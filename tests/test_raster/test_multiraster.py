@@ -19,6 +19,8 @@ from geoutils._typing import NDArrayNum
 from geoutils.raster import RasterType
 from geoutils.raster.raster import _default_nodata
 
+import xarray as xr
+from geoutils.raster.xr_accessor import DataArrayRasterAccessor
 
 class RealImageStack:
     """
@@ -299,6 +301,99 @@ class TestMultiRaster:
         "rasters",
         [
             lazy_fixtures("images_1d"),
+            lazy_fixtures("images_different_crs"),
+            lazy_fixtures("images_3d"),
+            lazy_fixtures("images_nodata_zero"),
+        ],
+    )  # type: ignore
+    def test_stack_dask(self, rasters: Any) -> None:  # type: ignore
+        """Test raster.stack"""
+
+        # Silence the reprojection warning for default nodata value
+        warnings.filterwarnings(
+            "ignore", category=UserWarning, message="New nodata value cells already exist in the data array.*"
+        )
+        warnings.filterwarnings("ignore", category=UserWarning, message="For reprojection, nodata must be set.*")
+        warnings.filterwarnings("ignore", category=UserWarning, message="Unmasked values equal to*")
+
+
+        rasters.img1.set_nodata(0)
+        rasters.img2.set_nodata(0)
+
+        rasters.img1.to_file("img1.tif")
+        rasters.img2.to_file("img2.tif")
+
+        img1_d = gu.open_raster("img1.tif", chunks={"x": 200, "y": 200})
+        img2_d = gu.open_raster("img2.tif", chunks={"x": 200, "y": 200})
+        img1_d.rst.set_nodata(0)
+        img2_d.rst.set_nodata(0)
+
+        def test_equal(stacked_img, stacked_img_dask):
+            assert stacked_img.count == stacked_img_dask.rst.count
+            assert stacked_img.transform == stacked_img_dask.rst.transform
+            assert stacked_img.crs == stacked_img_dask.rst.crs
+            assert stacked_img.data.shape == stacked_img_dask.rst.data.shape
+            assert stacked_img.nodata == stacked_img_dask.rst.nodata
+            assert np.all(stacked_img.data - stacked_img_dask.rst.data) == 0
+            # assert np.array_equal(stacked_img.data, stacked_img_dask.rst.data)
+
+        # Default
+        stacked_img = gu.raster.stack([rasters.img1, rasters.img2])
+        stacked_img_dask = gu.raster.stack([img1_d.rst, img2_d.rst])
+        assert isinstance(stacked_img_dask, xr.DataArray)
+        assert stacked_img_dask._in_memory is False
+
+        stacked_img_dask = stacked_img_dask.compute()
+        assert stacked_img_dask._in_memory is True
+        test_equal(stacked_img, stacked_img_dask)
+
+        # use_ref_bounds = True
+        stacked_img = gu.raster.stack([rasters.img1, rasters.img2], use_ref_bounds=True)
+        stacked_img_dask = gu.raster.stack([img1_d.rst, img2_d.rst], use_ref_bounds=True).compute()
+        test_equal(stacked_img, stacked_img_dask)
+
+        # use_ref_bounds = True
+        stacked_img = gu.raster.stack([rasters.img1, rasters.img2], use_ref_bounds=True)
+        stacked_img_dask = gu.raster.stack([img1_d.rst, img2_d.rst], use_ref_bounds=True).compute()
+        test_equal(stacked_img, stacked_img_dask)
+
+        # use_ref_bounds = True
+        stacked_img = gu.raster.stack([rasters.img1, rasters.img2], use_ref_bounds=True, reference=1)
+        stacked_img_dask = gu.raster.stack([img1_d.rst, img2_d.rst], use_ref_bounds=True, reference=1).compute()
+        test_equal(stacked_img, stacked_img_dask)
+
+        # Lazyness continuity
+        inter_stack_d = gu.raster.stack([img1_d.rst, img2_d.rst], use_ref_bounds=True)  # not computed
+        assert inter_stack_d._in_memory is False
+        stacked_img_dask = gu.raster.stack([img2_d.rst, inter_stack_d.rst], use_ref_bounds=True)  # not computed
+        assert inter_stack_d._in_memory is False
+        assert stacked_img_dask._in_memory is False
+
+        stacked_img = gu.raster.stack([rasters.img2, rasters.img1, rasters.img2], use_ref_bounds=True)  # not computed
+        test_equal(stacked_img, stacked_img_dask)
+
+        stacked_img_dask = stacked_img_dask.compute()   # computation
+        assert inter_stack_d._in_memory is False
+        assert stacked_img_dask._in_memory is True
+
+        # merge
+        rgbnir = gu.raster.merge_rasters([rasters.img1, rasters.img2])
+        assert img1_d.rst.is_loaded is False
+        assert img2_d.rst.is_loaded is False
+
+        rgbnir_d = gu.raster.merge_rasters([img1_d.rst, img2_d.rst])
+        #assert rgbnir_d._in_memory is False
+        rgbnir_d = rgbnir_d.compute()
+        # assert rgbnir_d._in_memory is True
+        test_equal(rgbnir, rgbnir_d)
+
+
+
+
+    @pytest.mark.parametrize(
+        "rasters",
+        [
+            lazy_fixtures("images_1d"),
             lazy_fixtures("images_3d"),
             lazy_fixtures("images_different_crs"),
         ],
@@ -487,6 +582,10 @@ class TestMultiRaster:
         # Compare the fallback with the same reduction through NumPy's axis argument
         merged = gu.raster.merge_rasters([rasters.img1, rasters.img2], merge_algorithm=custom_func)
         expected = gu.raster.merge_rasters([rasters.img1, rasters.img2], merge_algorithm=np.logical_and.reduce)
+        print (merged.shape, expected.shape)
+        print (len(merged.data))
+        print(len(expected.data))
+
         assert merged.raster_equal(expected)
 
     @pytest.mark.parametrize(
