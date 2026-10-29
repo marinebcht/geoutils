@@ -31,7 +31,8 @@ from packaging.version import Version
 from geoutils._misc import deprecate
 from geoutils._typing import NDArrayNum
 from geoutils.projtools import align_bounds, merge_bounds
-from geoutils.raster.raster import Raster, _default_nodata, RasterType
+from geoutils.raster.raster import Raster, RasterType, _default_nodata
+
 
 def load_multiple_rasters(
     raster_paths: list[str], crop: bool = True, ref_grid: int | None = None, **kwargs: Any
@@ -123,7 +124,9 @@ def load_multiple_rasters(
 
     return output_rst
 
-from geoutils.multiproc.mparray import   MultiprocConfig
+
+from geoutils.multiproc.mparray import MultiprocConfig
+
 
 def stack(
     rasters: list[RasterType],
@@ -153,9 +156,9 @@ def stack(
 
     :returns: The merged raster with same CRS and resolution (and optionally bounds) as the reference.
     """
-    print ("# stack rasters")
-    import xarray as xr
+    print("# stack rasters")
     import dask.array as da
+    import xarray as xr
 
     # Select reference raster
     if isinstance(reference, int):
@@ -175,27 +178,22 @@ def stack(
             return_rio_bbox=True,
         )
 
-    lazy = (
-            da is not None
-            and any(isinstance(r.data, da.Array) for r in rasters)
-    )
-
+    lazy = da is not None and any(isinstance(r.data, da.Array) for r in rasters)
 
     from geoutils.raster.transformation import _check_reproj_nodata_dtype
-    dtype, src_nodata, nodata = _check_reproj_nodata_dtype(source_raster=reference_raster, nodata=None, dtype=None,
-                                                           force_source_nodata=None)
+
+    dtype, src_nodata, nodata = _check_reproj_nodata_dtype(
+        source_raster=reference_raster, nodata=None, dtype=None, force_source_nodata=None
+    )
 
     # Make a data list and add all the reprojected rasters into it.
     data: list[NDArrayNum] = []
     from contextlib import ExitStack, contextmanager
 
-
     total_bands = sum(r.count for r in rasters)
-
 
     for r, raster in enumerate(rasters):
         # Reproject to reference grid
-
 
         reprojected_raster = raster.reproject(
             bounds=dst_bounds,
@@ -208,21 +206,22 @@ def stack(
             mp_config=mp_config,
         )
 
-
         if da is not None and isinstance(reference_raster.data, da.Array):
             reprojected_raster = reprojected_raster.fillna(nodata)
             if reprojected_raster.rst.count == 1:
                 reprojected_raster = reprojected_raster.expand_dims(dim={"band": [1]})
             data.append(reprojected_raster)
         else:
-            nb_band = reprojected_raster.rst.count if isinstance(reprojected_raster, xr.DataArray) else reprojected_raster.count
+            nb_band = (
+                reprojected_raster.rst.count
+                if isinstance(reprojected_raster, xr.DataArray)
+                else reprojected_raster.count
+            )
             if nb_band == 1:
                 data.append(reprojected_raster.data[:])
             else:
                 for b in range(nb_band):
                     data.append(reprojected_raster.data[b, :])
-
-
 
     if da is not None and isinstance(reference_raster.data, da.Array):
         res = xr.concat(data, dim="band")
@@ -292,8 +291,8 @@ def merge_rasters(
 
     :returns: The merged raster with same CRS and resolution (and optionally bounds) as the reference.
     """
-    print ("# merge rasters")
-    print (rasters[0].is_loaded)
+    print("# merge rasters")
+    print(rasters[0].is_loaded)
 
     # Make sure merge_algorithm is a list
     if not isinstance(merge_algorithm, (list, tuple)):
@@ -322,19 +321,16 @@ def merge_rasters(
         reference=reference,
         resampling_method=resampling_method,
         use_ref_bounds=use_ref_bounds,
-        mp_config=mp_config
-
+        mp_config=mp_config,
     )
     import dask.array as da
-
 
     # Try to use the keyword axis=0 for the merging algorithm (if it's a numpy ufunc).
     merged_data = []
     is_dask = isinstance(raster_stack.data, da.Array)
-    print ("avant", raster_stack.data)
+    print("avant", raster_stack.data)
     for algo in merge_algorithm:
         if is_dask:
-
             out = da.map_blocks(
                 lambda x: algo(x, axis=0),
                 raster_stack.data,
@@ -348,8 +344,8 @@ def merge_rasters(
                 # If that doesn't work, use the slower np.apply_along_axis approach.
             except TypeError as exception:
                 if not (
-                        "'axis' is an invalid keyword" in str(exception)
-                        or "got an unexpected keyword argument 'axis'" in str(exception)
+                    "'axis' is an invalid keyword" in str(exception)
+                    or "got an unexpected keyword argument 'axis'" in str(exception)
                 ):
                     raise exception
 
@@ -360,6 +356,7 @@ def merge_rasters(
         else:
             nodata = _default_nodata(merged_data.dtype)
         from geoutils.raster.xr_accessor import DataArrayRasterAccessor
+
         merged_raster = DataArrayRasterAccessor.from_array(
             data=np.reshape(merged_data, (len(merged_data),) + merged_data[0].shape),
             transform=raster_stack.rst.transform,
@@ -368,7 +365,6 @@ def merge_rasters(
         )
 
     else:
-
         # Convert to masked array, and set all Nans to nodata
         merged_data = np.ma.asarray(merged_data)
         if reference_raster.nodata is not None:

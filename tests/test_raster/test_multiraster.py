@@ -11,6 +11,7 @@ import numpy as np
 import pyproj
 import pytest
 import rasterio as rio
+import xarray as xr
 from pytest_lazy_fixtures import lf as lazy_fixtures
 
 import geoutils as gu
@@ -18,9 +19,8 @@ from geoutils import examples
 from geoutils._typing import NDArrayNum
 from geoutils.raster import RasterType
 from geoutils.raster.raster import _default_nodata
-
-import xarray as xr
 from geoutils.raster.xr_accessor import DataArrayRasterAccessor
+
 
 class RealImageStack:
     """
@@ -316,7 +316,6 @@ class TestMultiRaster:
         warnings.filterwarnings("ignore", category=UserWarning, message="For reprojection, nodata must be set.*")
         warnings.filterwarnings("ignore", category=UserWarning, message="Unmasked values equal to*")
 
-
         rasters.img1.set_nodata(0)
         rasters.img2.set_nodata(0)
 
@@ -372,7 +371,7 @@ class TestMultiRaster:
         stacked_img = gu.raster.stack([rasters.img2, rasters.img1, rasters.img2], use_ref_bounds=True)  # not computed
         test_equal(stacked_img, stacked_img_dask)
 
-        stacked_img_dask = stacked_img_dask.compute()   # computation
+        stacked_img_dask = stacked_img_dask.compute()  # computation
         assert inter_stack_d._in_memory is False
         assert stacked_img_dask._in_memory is True
 
@@ -382,13 +381,10 @@ class TestMultiRaster:
         assert img2_d.rst.is_loaded is False
 
         rgbnir_d = gu.raster.merge_rasters([img1_d.rst, img2_d.rst])
-        #assert rgbnir_d._in_memory is False
+        # assert rgbnir_d._in_memory is False
         rgbnir_d = rgbnir_d.compute()
         # assert rgbnir_d._in_memory is True
         test_equal(rgbnir, rgbnir_d)
-
-
-
 
     @pytest.mark.parametrize(
         "rasters",
@@ -582,8 +578,8 @@ class TestMultiRaster:
         # Compare the fallback with the same reduction through NumPy's axis argument
         merged = gu.raster.merge_rasters([rasters.img1, rasters.img2], merge_algorithm=custom_func)
         expected = gu.raster.merge_rasters([rasters.img1, rasters.img2], merge_algorithm=np.logical_and.reduce)
-        print (merged.shape, expected.shape)
-        print (len(merged.data))
+        print(merged.shape, expected.shape)
+        print(len(merged.data))
         print(len(expected.data))
 
         assert merged.raster_equal(expected)
