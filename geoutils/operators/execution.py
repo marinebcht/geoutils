@@ -5,9 +5,10 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
+#
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+# http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -205,8 +206,6 @@ def _resample_at_points(
     points: tuple[Number, Number] | tuple[NDArrayNum, NDArrayNum],
     operator: Interpolator | Reducer,
     *,
-    area_or_point: Literal["Area", "Point"] | None,
-    shift_area_or_point: bool | None,
     nodata_propagation: NodataPropagation,
     dist_nodata_spread: NodataSpread | None,
     neighborhood: GridNeighbours | None = None,
@@ -257,8 +256,6 @@ def _resample_at_points(
                 transform,
                 (coordinates[0][start:stop], coordinates[1][start:stop]),
                 operator,
-                area_or_point=area_or_point,
-                shift_area_or_point=shift_area_or_point,
                 nodata_propagation=nodata_propagation,
                 dist_nodata_spread=dist_nodata_spread,
                 neighborhood=neighborhood,
@@ -276,7 +273,6 @@ def _resample_at_points(
             array,
             transform,
             points,
-            area_or_point=area_or_point,
             fractional_window=fractional_window,
             fractional_shape=fractional_shape,
             coverage=neighborhood.coverage if neighborhood is not None else "fractional",
@@ -292,8 +288,6 @@ def _resample_at_points(
             transform,
             points,
             operator,
-            area_or_point=area_or_point,
-            shift_area_or_point=shift_area_or_point,
             nodata_propagation=nodata_propagation,
             neighborhood=neighborhood,
             band=band,

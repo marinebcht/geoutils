@@ -279,7 +279,7 @@ class TestRasterPoint:
         irregular_x[1] += 0.25
         with pytest.raises(ValueError, match="Grid coordinates must be regular"):
             gu.Raster.from_pointcloud_regular(pointcloud, grid_coords=(irregular_x, irregular_y))
-        with pytest.raises(ValueError, match="at least two values"):
+        with pytest.raises(ValueError, match="at least 2 points"):
             gu.Raster.from_pointcloud_regular(pointcloud, grid_coords=(x_coords[:1], y_coords))
         with pytest.raises(ValueError, match="must increase"):
             gu.Raster.from_pointcloud_regular(pointcloud, grid_coords=(x_coords[::-1], y_coords))
@@ -293,7 +293,7 @@ class TestRasterPoint:
         transform = rio.transform.from_origin(0, 2, 1, 1)
         raster = gu.Raster.from_array(np.arange(4).reshape((2, 2)), transform, 32633)
         dataframe = raster.to_pointcloud().gdf.copy()
-        dataframe.loc[dataframe.index[0], "geometry"] = Point(-1, 2)
+        dataframe.loc[dataframe.index[0], "geometry"] = Point(-0.5, 1.5)
 
         # Reject the negative column instead of writing its value into the last raster column
         with pytest.raises(ValueError, match="fall outside the grid"):

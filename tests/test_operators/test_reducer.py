@@ -37,6 +37,7 @@ from geoutils.operators.reducer import (
     StandardDeviation,
     Sum,
 )
+from geoutils.projtools import _affine_matmul
 from tests.operator_helpers import SupportMassReducer
 
 
@@ -1032,7 +1033,9 @@ class TestRasterReducerReferences:
             crs=32632,
             nodata=-9999,
         )
-        destination_transform = Affine.translation(3, 17) * Affine.rotation(11) * Affine.scale(2, -2)
+        destination_transform = _affine_matmul(
+            _affine_matmul(Affine.translation(3, 17), Affine.rotation(11)), Affine.scale(2, -2)
+        )
         reference = gu.Raster.from_array(
             np.zeros((5, 5)),
             destination_transform,
@@ -1072,7 +1075,9 @@ class TestRasterReducerReferences:
             crs=32632,
             nodata=-9999,
         )
-        destination_transform = Affine.translation(0.4, 5.4) * Affine.rotation(13) * Affine.scale(2.2, -2.2)
+        destination_transform = _affine_matmul(
+            _affine_matmul(Affine.translation(0.4, 5.4), Affine.rotation(13)), Affine.scale(2.2, -2.2)
+        )
         reference = gu.Raster.from_array(np.zeros((2, 2)), destination_transform, crs=32632, nodata=-9999)
 
         # Compare direct ExactExtract statistics with reductions calculated from Shapely intersection areas
@@ -1092,7 +1097,7 @@ class TestReducerUncertainty:
         values = np.array([[0, 10], [20, 30]], dtype=float)
         raster = gu.Raster.from_array(values, transform=rio.transform.from_origin(0, 2, 1, 1), crs=32631)
         point = (0.75, 1.25)
-        errors = gu.ErrorStructure([gu.ErrorComponent("measurement", 2)])
+        errors = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 2)])
 
         # Covered fractions are 9/16, 3/16, 3/16, 1/16 in row order
         ordinary = raster.reduce_at_points(point, reducer_function=Mean(), window=1, as_array=True)
@@ -1129,7 +1134,7 @@ class TestReducerUncertainty:
         values[2, 2] = np.nan
         raster = gu.Raster.from_array(values, transform=rio.transform.from_origin(0, 5, 1, 1), crs=4326, nodata=-9999)
         x, y = raster.ij2xy(2, 2, force_offset="center")
-        source_errors = gu.ErrorStructure([gu.ErrorComponent("measurement", 2)])
+        source_errors = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 2)])
 
         # Compare the default missing-value rule with one that rejects the whole window
         ignored = raster.resample_at_points(as_array=True, points=(x, y), method=Mean(), error_structure=source_errors)
@@ -1163,16 +1168,16 @@ class TestReducerUncertainty:
 
         # Two nearby values average to four; the distant value would change the result if selected
         points = gu.PointCloud.from_xyz([0, 1, 4], [0, 0, 0], [2, 6, 100], crs=32631)
-        reference = gu.Raster.from_array(np.zeros((1, 1)), rio.transform.from_origin(0, 0, 2, 3), crs=32631)
+        reference = gu.Raster.from_array(np.zeros((1, 1)), rio.transform.from_origin(-1, 1.5, 2, 3), crs=32631)
         operator = Mean(neighborhood=neighborhood)
-        errors = gu.ErrorStructure([gu.ErrorComponent("measurement", 2)])
+        errors = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 2)])
 
         # The point radius is in map units even though the output pixels have unequal dimensions
         result = points.grid(
             ref=reference,
             resampling=operator,
             engine=engine,
-            dist_nodata_pixel=30,
+            radius=30,
             nodata_handling="ignore",
             error_structure=errors,
         )
@@ -1183,7 +1188,7 @@ class TestReducerUncertainty:
                 "ref": reference,
                 "resampling": operator,
                 "engine": engine,
-                "dist_nodata_pixel": 30,
+                "radius": 30,
                 "nodata_handling": "ignore",
             },
         )
@@ -1211,7 +1216,7 @@ class TestReducerUncertainty:
         points = gu.PointCloud.from_xyz([0, 0.8, 2.1, 3.3], [0, 0.1, 2.2, 0.3], [2, 4, 8, 16], crs=32631)
         operator = operator_type(neighborhood=PointNeighbours(max_points=3))
         grid_coords = (np.array([0.2, 1.2]), np.array([0.3, 1.3]))
-        errors = gu.ErrorStructure([gu.ErrorComponent("measurement", 0)])
+        errors = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 0)])
 
         # Small rounding differences can arise from the compiled weighted sums
         result = points.grid(
@@ -1231,7 +1236,7 @@ class TestReducerUncertainty:
                 "nodata_handling": "ignore",
             },
             method="numerical",
-            n_samples=2,
+            n_simulations=2,
             random_state=4,
         )
         assert np.allclose(summary.mean.to_nanarray().reshape(-1), result.to_nanarray().reshape(-1), equal_nan=True)
@@ -1254,7 +1259,7 @@ class TestReducerUncertainty:
             crs=32632,
             nodata=-9999,
         )
-        source_error = gu.ErrorStructure([gu.ErrorComponent("measurement", 1)])
+        source_error = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 1)])
 
         # Check that requesting uncertainty returns the same mean values as the ordinary reprojection
         expected = source.reproject(reference, resampling=rio.enums.Resampling.average)

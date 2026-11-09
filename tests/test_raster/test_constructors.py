@@ -1,6 +1,6 @@
 """Test raster construction from arrays."""
 
-from typing import Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 import pytest
@@ -8,6 +8,7 @@ import xarray as xr
 from affine import Affine
 
 import geoutils as gu
+from geoutils.exceptions import InvalidCRSError
 
 
 class TestRasterConstructors:
@@ -81,8 +82,10 @@ class TestRasterConstructorsChunked:
 
     @pytest.mark.parametrize("as_object_type", ["dataarray", "dataset"])
     @pytest.mark.parametrize("bands", [1, 2])
-    def test_from_array__loading_laziness(self, as_object_type: Literal["dataarray", "dataset"], bands: int) -> None:
-        """Checks that lazy construction runs no tasks and exactly matches in-memory construction."""
+    def test_from_array__loading_laziness(
+        self, as_object_type: Literal["dataarray", "dataset"], bands: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Checks that lazy construction runs no tasks and exactly matches eager construction."""
         pytest.importorskip("dask")
         import dask.array as da
         from dask.callbacks import Callback
@@ -96,8 +99,9 @@ class TestRasterConstructorsChunked:
 
         # We construct both outputs, checking there is no task execution during lazy construction
         eager = gu.raster.from_array(values, transform, 32631, data_name="dem", as_object_type=as_object_type)
+        monkeypatch.setitem(gu.config, "raster_return_type", as_object_type)
         with Callback(pretask=lambda *args: pytest.fail("Constructing rasters must not compute pixels")):
-            lazy = gu.raster.from_array(chunks, transform, 32631, data_name="dem", as_object_type=as_object_type)
+            lazy = gu.raster.from_array(chunks, transform, 32631, data_name="dem")
         raster = lazy.dem if as_object_type == "dataset" else lazy
 
         # Check loading, then equality
@@ -122,3 +126,20 @@ class TestRasterConstructorsErrors:
         transform = Affine(10, 0, 0, 0, -10, 20)
         with pytest.raises(ValueError, match="as_object_type"):
             gu.raster.from_array(values, transform, 32631, as_object_type="geodataframe")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "constructor", [gu.Raster.from_array, gu.raster.from_array, gu.DataArrayRasterAccessor.from_array]
+    )
+    def test_crs__error_invalid_input(self, constructor: Callable[..., Any]) -> None:
+        """Checks an error is raised for invalid CRSs during raster construction and assignment."""
+
+        values = np.ones((2, 3))
+        transform = Affine(10, 0, 0, 0, -10, 20)
+        with pytest.raises(InvalidCRSError):
+            constructor(values, transform, "invalid-crs")
+
+        raster = constructor(values, transform, None)
+        interface = raster if isinstance(raster, gu.Raster) else raster.rst
+        with pytest.raises(InvalidCRSError):
+            interface.set_crs("invalid-crs")
+        assert interface.crs is None

@@ -22,7 +22,6 @@ Functions for manipulating georeferencing of the raster objects.
 
 from __future__ import annotations
 
-import warnings
 from copy import deepcopy
 from typing import Any, Iterable, Literal
 
@@ -31,6 +30,7 @@ import rasterio as rio
 
 from geoutils._config import config
 from geoutils._typing import ArrayLike, DTypeLike, NDArrayNum
+from geoutils.exceptions import InvalidGridError, _warn
 
 
 def _check_affine_georeferencing(raster: Any, operation: str) -> None:
@@ -40,7 +40,7 @@ def _check_affine_georeferencing(raster: Any, operation: str) -> None:
     gcps = getattr(raster, "gcps", ([], None))[0]
     rpcs = getattr(raster, "rpcs", None)
     if gcps or rpcs is not None:
-        raise ValueError(
+        raise InvalidGridError(
             f"{operation} requires an affine grid. Call reproject() first for rasters referenced by GCPs or RPCs."
         )
 
@@ -71,25 +71,9 @@ def _ij2xy(
     i: ArrayLike,
     j: ArrayLike,
     transform: rio.transform.Affine,
-    area_or_point: Literal["Area", "Point"] | None,
-    shift_area_or_point: bool | None = None,
-    force_offset: str | None = None,
+    force_offset: str = "center",
 ) -> tuple[NDArrayNum, NDArrayNum]:
     """See description of Raster.ij2xy."""
-
-    # If undefined, default to the global system config
-    if shift_area_or_point is None:
-        shift_area_or_point = config["shift_area_or_point"]
-
-    # Shift by half a pixel back for "Point" interpretation
-    if shift_area_or_point and force_offset is None:
-        if area_or_point is not None and area_or_point == "Point":
-            i = np.asarray(i) - 0.5
-            j = np.asarray(j) - 0.5
-
-    # Default offset is upper-left for raster coordinates
-    if force_offset is None:
-        force_offset = "ul"
 
     x, y = rio.transform.xy(transform, i, j, offset=force_offset)
 
@@ -100,22 +84,14 @@ def _xy2ij(
     x: ArrayLike,
     y: ArrayLike,
     transform: rio.transform.Affine,
-    area_or_point: Literal["Area", "Point"] | None,
     op: type = np.float32,
     precision: float | None = None,
-    shift_area_or_point: bool | None = None,
 ) -> tuple[NDArrayNum, NDArrayNum]:
     """See description of Raster.xy2ij."""
 
-    # If undefined, default to the global system config
-    if shift_area_or_point is None:
-        shift_area_or_point = config["shift_area_or_point"]
-
     # Input checks
     if op not in [np.float32, np.float64, float]:
-        raise UserWarning(
-            "Operator is not of type float: rio.Dataset.index might return unreliable indexes due to rounding issues."
-        )
+        raise TypeError("Argument 'op' must be float, np.float32 or np.float64 to avoid rounding pixel coordinates.")
 
     i, j = rio.transform.rowcol(transform, x, y, op=op, precision=precision)
 
@@ -136,20 +112,9 @@ def _xy2ij(
     else:
         i, j = (np.asarray(i), np.asarray(j))
 
-    # AREA_OR_POINT GDAL attribute, i.e. does the value refer to the upper left corner "Area" or
-    # the center of pixel "Point". This normally has no influence on georeferencing, it's only
-    # about the interpretation of the raster values, and thus can affect sub-pixel interpolation,
-    # for more details see: https://gdal.org/user/raster_data_model.html#metadata
-
-    # If the user wants to shift according to the interpretation
-    if shift_area_or_point:
-        # Shift by half a pixel if the AREA_OR_POINT attribute is "Point", otherwise leave as is
-        if area_or_point is not None and area_or_point == "Point":
-            if not isinstance(i.flat[0], (np.floating, float)):
-                raise ValueError("Operator must return np.floating values to perform pixel interpretation shifting.")
-
-            i += 0.5
-            j += 0.5
+    # GDAL pixel coordinates start at cell corners, while integer array indices locate cell centers
+    i = i - 0.5
+    j = j - 0.5
 
     # Convert output indexes to integer if they are all whole numbers
     if np.all(np.mod(i, 1) == 0) and np.all(np.mod(j, 1) == 0):
@@ -162,10 +127,8 @@ def _xy2ij(
 def _coords(
     transform: rio.transform.Affine,
     shape: tuple[int, int],
-    area_or_point: Literal["Area", "Point"] | None,
     grid: bool = True,
-    shift_area_or_point: bool | None = None,
-    force_offset: str | None = None,
+    force_offset: str = "center",
 ) -> tuple[NDArrayNum, NDArrayNum]:
     """See description of Raster.coords."""
 
@@ -178,8 +141,6 @@ def _coords(
             i=rows.ravel(),
             j=columns.ravel(),
             transform=transform,
-            area_or_point=area_or_point,
-            shift_area_or_point=shift_area_or_point,
             force_offset=force_offset,
         )
         return np.asarray(xx).reshape(shape), np.asarray(yy).reshape(shape)
@@ -189,16 +150,12 @@ def _coords(
         i=np.arange(shape[0] - 1, -1, -1),
         j=0,
         transform=transform,
-        area_or_point=area_or_point,
-        shift_area_or_point=shift_area_or_point,
         force_offset=force_offset,
     )
     xx, _ = _ij2xy(
         i=0,
         j=np.arange(shape[1]),
         transform=transform,
-        area_or_point=area_or_point,
-        shift_area_or_point=shift_area_or_point,
         force_offset=force_offset,
     )
 
@@ -215,16 +172,16 @@ def _outside_bounds(
     yj: ArrayLike,
     transform: rio.transform.Affine,
     shape: tuple[int, int],
-    area_or_point: Literal["Area", "Point"] | None,
     index: bool = True,
 ) -> bool:
     """See description of Raster.outside_image."""
 
     # If not passed as X/Y index, convert from coordinates
     if not index:
-        row, col = _xy2ij(xi, yj, transform=transform, area_or_point=area_or_point)
+        row, col = _xy2ij(xi, yj, transform=transform)
     else:
-        row, col = xi, yj  # type: ignore
+        row, col = np.asarray(xi), np.asarray(yj)
+    row, col = row + 0.5, col + 0.5
 
     # Row and columns can't be negative
     if np.any(np.array((col, row)) < 0):
@@ -245,20 +202,22 @@ def _res(transform: rio.transform.Affine) -> tuple[float, float]:
 def _bbox(transform: rio.transform.Affine, shape: tuple[int, int]) -> rio.coords.BoundingBox:
     """See description of Raster.bbox."""
 
-    return rio.coords.BoundingBox(*rio.transform.array_bounds(height=shape[0], width=shape[1], transform=transform))
+    left, bottom, right, top = rio.transform.array_bounds(height=shape[0], width=shape[1], transform=transform)
+    # Order limits for grids with positive Y or negative X scales
+    return rio.coords.BoundingBox(min(left, right), min(bottom, top), max(left, right), max(bottom, top))
 
 
 def _cast_pixel_interpretation(
     area_or_point1: Literal["Area", "Point"] | None, area_or_point2: Literal["Area", "Point"] | None
 ) -> Literal["Area", "Point"] | None:
     """
-    Cast two pixel interpretations and warn if not castable.
+    Cast two pixel interpretations and optionally warn if they differ.
 
     Casts to:
      - "Area" if both are "Area",
      - "Point" if both are "Point",
      - None if any of the interpretation is None, or
-     - None if one is "Area" and the other "Point" (and raises a warning).
+     - None if one is "Area" and the other "Point" (and warns if configured).
     """
 
     # If one is None, cast to None
@@ -275,7 +234,7 @@ def _cast_pixel_interpretation(
             'warnings of pixel interpretation with geoutils.config["warn_area_or_point"]=False.'
         )
         if config["warn_area_or_point"]:
-            warnings.warn(message=msg, category=UserWarning)
+            _warn(message=msg)
 
     return area_or_point_out
 

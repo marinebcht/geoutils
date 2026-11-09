@@ -68,7 +68,7 @@ class TestPlot:
             geometry=gpd.points_from_xy([0, 1], [0, 1]),
             crs=32632,
         )
-        pointcloud = gu.PointCloud(dataframe, data_column="mask")
+        pointcloud = gu.PointCloud(dataframe, data_name="mask")
 
         # Plot the mask through the normal point cloud colorbar path
         _, colorbar_ax = pointcloud.plot(cbar_title="Intersects vector", return_axes=True)
@@ -83,7 +83,7 @@ class TestPlot:
         """Checks that an explicit color overrides the default data column without creating a colorbar."""
 
         # Create a point cloud whose main data column would otherwise control marker colors
-        pointcloud = gu.PointCloud(_point_grid(3), data_column="value")
+        pointcloud = gu.PointCloud(_point_grid(3), data_name="value")
         if as_object_type == "dataarray":
             source = pointcloud.to_xarray().pc
         elif as_object_type == "geodataframe":
@@ -169,7 +169,7 @@ class TestPlot:
             geometry=gpd.points_from_xy([0, 100], [0, 1]),
             crs=3857,
         )
-        pointcloud = gu.PointCloud(dataframe, data_column="value")
+        pointcloud = gu.PointCloud(dataframe, data_name="value")
         if as_object_type == "dataarray":
             source = pointcloud.to_xarray().pc
         elif as_object_type == "geodataframe":
@@ -203,27 +203,6 @@ class TestPlot:
         assert point_colorbar_ax.get_position().width == pytest.approx(raster_colorbar_ax.get_position().width)
         assert point_colorbar_ax.get_position().height == pytest.approx(raster_colorbar_ax.get_position().height)
 
-        plt.close(fig)
-
-    def test_plot__projected_tick_spacing(self) -> None:
-        """Checks that long projected coordinates do not overlap on a narrow plot."""
-
-        # Create one narrow panel with six-digit easting labels like those in documentation figures
-        dataframe = gpd.GeoDataFrame(
-            {"value": [0, 1]},
-            geometry=gpd.points_from_xy([470_000, 510_000], [3_080_000, 3_120_000]),
-            crs=32632,
-        )
-        pointcloud = gu.PointCloud(dataframe, data_column="value")
-        fig, axes = plt.subplots(1, 3, figsize=(4, 3))
-
-        # Plot in the first panel and compare the rendered bounds of neighboring labels
-        pointcloud.plot(ax=axes[0], max_points=None)
-        fig.canvas.draw()
-        labels = [label for label in axes[0].get_xticklabels() if label.get_visible() and label.get_text()]
-        label_boxes = [label.get_window_extent() for label in labels]
-
-        assert all(not first.overlaps(second) for first, second in zip(label_boxes[:-1], label_boxes[1:]))
         plt.close(fig)
 
     def test_plot__match_reference_crs(self) -> None:

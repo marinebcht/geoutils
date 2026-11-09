@@ -20,7 +20,6 @@
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Generic, Literal, TypeVar, cast
 
@@ -33,8 +32,10 @@ from rasterio import features
 from shapely.geometry import box
 from shapely.ops import unary_union
 
+from geoutils._dispatch import _check_same_shape
 from geoutils._misc import import_optional, silence_rasterio_message
 from geoutils._typing import DTypeLike, NDArrayBool, NDArrayNum, Number
+from geoutils.exceptions import _warn
 from geoutils.multiproc.chunked import (
     ChunkedGeoGrid,
     GeoGrid,
@@ -75,8 +76,7 @@ def _canon_values(values: NDArrayNum, atol: float, *, out_dtype: DTypeLike = Non
 
     # Convert to float64 before snapped mapping, to ensure enough precision
     v64 = v.astype(np.float64, copy=False)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=RuntimeWarning)
+    with np.errstate(invalid="ignore", over="ignore"):
         q = np.rint(v64 / float(atol)).astype(np.int64)
 
     # Snap to tolerance grid, preserve dtype or follow user-input
@@ -140,8 +140,7 @@ def _polygonize_base(
     # Safety checks (should never be triggered at this stage)
     if values.ndim != 2 or mask.ndim != 2:
         raise ValueError("values and mask must be 2D arrays.")
-    if values.shape != mask.shape:
-        raise ValueError("values and mask must have identical shape.")
+    _check_same_shape(values.shape, mask.shape, "values and mask must have identical shape.")
 
     # If mask is empty, return empty but well-formed GeoDataFrame (important for chunked behaviour)
     m = np.asarray(mask, dtype=bool)
@@ -149,8 +148,12 @@ def _polygonize_base(
         return gpd.GeoDataFrame({data_name: [], value_column: []}, geometry=[], crs=crs)
 
     # Now, we let rasterio.features.shapes yield (geometry, value) pairs
-    warnings.filterwarnings("ignore", category=rio.errors.NotGeoreferencedWarning)
-    with silence_rasterio_message(param_name="MEM", warn_code="CPLE_AppDefined"):
+    with silence_rasterio_message(
+        param_name="MEM",
+        warn_code="CPLE_AppDefined",
+        ignore_georeferencing=True,
+        ignore_memory_driver_deprecation=True,
+    ):
         # We canonicalize values for float32 input (override Rasterio internal behaviour that is not exposed),
         # to ensure similar grouping behaviour in full-array or chunks
         v_arr = _canon_values(values, atol=float_tol)
@@ -249,7 +252,7 @@ def _polygonize_prepare(
     This function performs metadata-level normalization without touching the array (safe for Dask).
 
     Preparation includes:
-      1. Normalize `target_values` for mask rasters (force True, warn on non-boolean).
+      1. Check user inputs, then normalize `target_values` for mask rasters (force True, warn on non-boolean).
       2. Decide labeling mode:
          - boolean labeling (fast) when selection is a single class,
          - per-value labeling (exact) when selection is a set of discrete values.
@@ -259,27 +262,39 @@ def _polygonize_prepare(
       6. Store floating tolerance.
     """
 
-    # 1/ Normalize target spec for mask rasters (cheap)
+    # 1/ Check user inputs
     eff = target_values
+    numeric_types = (int, float, np.integer, np.floating)
+    if isinstance(eff, tuple):
+        if len(eff) != 2 or not all(isinstance(value, numeric_types) for value in eff):
+            raise ValueError(
+                "A target_values range must be a tuple of two numbers. "
+                "Use a list or array for exact value targets. Tuples are only for ranges."
+            )
+        if eff[0] > eff[1]:
+            raise ValueError(
+                "The lower bound of a target_values range must not exceed the upper bound. "
+                "Use a list or array for exact value targets. Tuples are only for ranges."
+            )
+    elif isinstance(eff, (list, np.ndarray)):
+        eff = np.asarray(eff)
+        if eff.ndim != 1 or eff.dtype.kind not in "biuf":
+            raise ValueError("A target_values list or array must contain numbers in one dimension.")
+
+    # Normalize target spec for mask rasters
     is_mask_raster = bool(getattr(source_raster, "is_mask", False))
     if is_mask_raster:
-        if target_values != "all" and (
-            not isinstance(target_values, (int, np.integer, float, np.floating)) or target_values not in [0, 1]
+        if not (isinstance(target_values, str) and target_values == "all") and (
+            not isinstance(target_values, numeric_types) or target_values not in [0, 1]
         ):
-            import warnings
-
-            warnings.warn(
+            _warn(
                 "Raster mask (boolean type) passed, using target value of 1 (True) and ignoring target "
                 f"values input {target_values!r}."
             )
         eff = True
 
     # 2/ Decide whether labeling can be boolean-only (faster computations)
-
-    # Fast path is valid whenever all selected pixels are a single “class”:
-    # - mask raster (eff=True)
-    # - scalar target
-    use_boolean_labeling = is_mask_raster or isinstance(eff, (int, float, np.integer, np.floating))
+    use_boolean_labeling = is_mask_raster or isinstance(eff, numeric_types)
 
     # 3/ Choose dtype for polygonize values (GeoPandas compatibility)
     final_dtype = _choose_polygonize_dtype(getattr(source_raster, "dtype", np.float32))
@@ -346,7 +361,7 @@ def _build_selection_mask(
         values_dtype = np.asarray(values).dtype
     v_dtype = np.dtype(values_dtype)
 
-    if eff == "all":
+    if isinstance(eff, str) and eff == "all":
         nodata = prepared.nodata
 
         # If nodata is NaN, treat as "float validity" (not NaN)
@@ -378,6 +393,10 @@ def _build_selection_mask(
     # If range, perform logical comparison
     if isinstance(eff, tuple):
         return ((values >= eff[0]) & (values <= eff[1])).astype(np.uint8)
+
+    # If discrete values, select each requested value
+    if isinstance(eff, (list, np.ndarray)):
+        return xp.isin(values, eff).astype(np.uint8)
 
     raise ValueError("target_values must be a number, a tuple, a sequence, or 'all'.")
 
@@ -882,8 +901,7 @@ def _chunked_seam_pairs_from_strips(
     # Ensure 2D strips
     if l_lab.ndim != 2 or r_lab.ndim != 2:
         raise ValueError("Seam strips must be 2D arrays.")
-    if l_lab.shape != r_lab.shape:
-        raise ValueError("Left/right seam strips must have identical shape.")
+    _check_same_shape(l_lab.shape, r_lab.shape, "Left/right seam strips must have identical shape.")
 
     pairs: list[tuple[int, int]] = []
 
@@ -1268,8 +1286,12 @@ def _chunked_polygonize_block_labels(
     feats: list[dict[str, Any]] = []
     lab_raster = np.asarray(labels, dtype=np.int32, order="C")
 
-    warnings.filterwarnings("ignore", category=rio.errors.NotGeoreferencedWarning)
-    with silence_rasterio_message(param_name="MEM", warn_code="CPLE_AppDefined"):
+    with silence_rasterio_message(
+        param_name="MEM",
+        warn_code="CPLE_AppDefined",
+        ignore_georeferencing=True,
+        ignore_memory_driver_deprecation=True,
+    ):
         for geom, lab in features.shapes(lab_raster, mask=mm, transform=transform, connectivity=connectivity):
             lab_i = int(lab)
             if lab_i == 0:

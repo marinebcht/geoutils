@@ -5,9 +5,10 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
+#
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+# http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -29,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from geoutils._dispatch import _get_pointcloud_interface, _get_raster_interface
+from geoutils._dispatch import _check_same_shape, _get_pointcloud_interface, _get_raster_interface
 from geoutils._misc import import_optional
 from geoutils.projtools import _affine_matmul
 from geoutils.uncertainty.error_structure import ErrorStructure
@@ -165,8 +166,7 @@ def _raster_spatial_mask(like: RasterBase) -> NDArray[np.bool_]:
     # A random field has one value per pixel, so mask a pixel only when every source band is invalid
     if mask.ndim == 3:
         mask = np.all(mask, axis=0)
-    if mask.shape != like.shape:
-        raise ValueError("Raster mask must match its two-dimensional spatial shape.")
+    _check_same_shape(mask.shape, like.shape, "Raster mask must match its two-dimensional spatial shape.")
     return np.asarray(mask, dtype=np.bool_)
 
 
@@ -715,7 +715,7 @@ def _chunked_point_fields_dask(
     elif like._is_dask:
         dataframe = like._dataset.repartition(npartitions=max(1, int(np.ceil(like.point_count / chunksize))))
     elif not like.is_loaded:
-        from geoutils.pointcloud.loading import open_pointcloud
+        from geoutils.pointcloud.io import open_pointcloud
 
         assert like.name is not None
         dataframe = open_pointcloud(
@@ -920,8 +920,8 @@ def _chunked_point_fields_multiproc(
     """Derive random fields per point partition and write to file with MP backend."""
 
     from geoutils.multiproc.cluster import _map_bounded
-    from geoutils.pointcloud.loading import _load_pointcloud_rows
-    from geoutils.pointcloud.writing import (
+    from geoutils.pointcloud.io import (
+        _load_pointcloud_rows,
         _resolve_pointcloud_output,
         _stage_pointcloud_partition,
         _write_pointcloud_partitions,

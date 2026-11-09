@@ -16,16 +16,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Functionalities for transformations of raster objects.
-"""
+"""Functionalities for transformations of raster objects."""
 
 from __future__ import annotations
 
 import os
-import warnings
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import replace
 from importlib.util import find_spec
@@ -40,15 +36,21 @@ from numpy.typing import NDArray
 from packaging.version import Version
 from rasterio.crs import CRS
 from rasterio.enums import Resampling
-from rasterio.vrt import WarpedVRT
 from shapely.geometry import box
 from shapely.strtree import STRtree
 
 from geoutils import projtools
 from geoutils._config import config
-from geoutils._dispatch import _check_crs, _check_match_bbox, _check_match_grid, _clip_geodataframe
+from geoutils._dispatch import (
+    _check_crs,
+    _check_match_bbox,
+    _check_match_grid,
+    _check_nodata_propagation,
+    _clip_geodataframe,
+)
 from geoutils._misc import import_optional, silence_rasterio_message
 from geoutils._typing import DTypeLike, MArrayNum, NDArrayBool, NDArrayNum
+from geoutils.exceptions import InvalidNodataError, InvalidResamplingError, _warn
 from geoutils.interface.rasterization import (
     _normalize_burn_values,
     _partition_burn_by_geogrids,
@@ -74,6 +76,7 @@ from geoutils.operators.interpolator import (
     RasterConvolution,
     _regular_interpolation_method,
 )
+from geoutils.operators.methods import _GDAL_RESAMPLING_ALIASES, _resampling_operator
 from geoutils.operators.neighbours import (
     GridCoverage,
     GridNeighbours,
@@ -85,7 +88,6 @@ from geoutils.operators.neighbours import (
 from geoutils.operators.nodata import (
     NodataHandling,
     NodataPropagation,
-    _validate_nodata_propagation,
 )
 from geoutils.operators.overlap import (
     GridIntersection,
@@ -110,6 +112,7 @@ from geoutils.operators.reducer import (
     Sum,
     _reduce_overlap_batch,
 )
+from geoutils.raster.io import _open_raster_dataset
 from geoutils.raster.referencing import (
     _bbox,
     _check_affine_georeferencing,
@@ -143,70 +146,6 @@ except ImportError:
         return decorator
 
 
-#####################################
-# 1/ DOWNSAMPLE AND OVERVIEW OPENING
-#####################################
-
-
-def _raster_overview_metadata(source: rio.io.DatasetReader, overview_level: int | None = None) -> dict[str, Any]:
-    """Read available overview metadata."""
-
-    factors = source.overviews(1)
-    selected_level = -1 if overview_level is None else int(overview_level)
-    selected_factor = factors[selected_level] if selected_level >= 0 else 1
-    metadata: dict[str, Any] = {
-        "overview_factors": factors,
-        "overview_selected_level": selected_level,
-        "overview_selected_factor": selected_factor,
-    }
-
-    # Include creation method only if it exists
-    resampling = source.tags(ns="rio_overview").get("resampling")
-    if resampling is not None:
-        metadata["overview_resampling"] = resampling
-    return metadata
-
-
-def _overview_level_for_downsample(source: rio.io.DatasetReader, downsample: float) -> int | None:
-    """Return the closest suitable stored overview level for a downsampling factor."""
-
-    # Match GDAL nearest-neighbor overview selection by allowing up to 20% oversampling
-    overview_level = None
-    for level, overview_factor in enumerate(source.overviews(1)):
-        if overview_factor > downsample * 1.2:
-            break
-        overview_level = level
-    return overview_level
-
-
-@contextmanager
-def _open_downsampled_raster(source: rio.io.DatasetReader, downsample: float) -> Iterator[WarpedVRT]:
-    """Open a reduced grid, using the closest suitable stored overview when one is available."""
-
-    # Define the requested grid from the native raster rather than from the selected overview
-    width = max(1, int(np.floor(source.width / downsample)))
-    height = max(1, int(np.floor(source.height / downsample)))
-    transform = projtools._affine_matmul(source.transform, affine.Affine.scale(downsample))
-
-    # Keep the selected overview open while the virtual raster resamples it to the requested grid
-    with ExitStack() as stack:
-        read_source = source
-        overview_level = _overview_level_for_downsample(source, downsample)
-        if overview_level is not None:
-            read_source = stack.enter_context(rio.open(source.name, overview_level=overview_level))
-        vrt = stack.enter_context(
-            WarpedVRT(
-                read_source,
-                crs=source.crs,
-                transform=transform,
-                width=width,
-                height=height,
-                resampling=Resampling.nearest,
-            )
-        )
-        yield vrt
-
-
 ###############
 # REPROJECT
 ###############
@@ -214,6 +153,7 @@ def _open_downsampled_raster(source: rio.io.DatasetReader, downsample: float) ->
 
 def _resampling_method_from_str(method_str: str) -> rio.enums.Resampling:
     """Get a rasterio resampling method from a string representation, e.g. "cubic_spline"."""
+    method_str = _GDAL_RESAMPLING_ALIASES.get(method_str, method_str)
     # Try to match the string version of the resampling method with a rio Resampling enum name
     for method in rio.enums.Resampling:
         if method.name == method_str:
@@ -221,7 +161,7 @@ def _resampling_method_from_str(method_str: str) -> rio.enums.Resampling:
             break
     # If no match was found, raise an error.
     else:
-        raise ValueError(
+        raise InvalidResamplingError(
             f"'{method_str}' is not a valid rasterio.enums.Resampling method. "
             f"Valid methods: {[method.name for method in rio.enums.Resampling]}"
         )
@@ -238,7 +178,7 @@ def _check_reproj_warp_options(
     if not np.isfinite(tolerance) or tolerance < 0:
         raise ValueError("tolerance must be a finite, non-negative number of source pixels.")
     if isinstance(resampling, (Interpolator, Reducer)) and (tolerance != 0 or apply_vertical):
-        raise ValueError("Positive tolerance and apply_vertical=True require a Rasterio resampling method.")
+        raise InvalidResamplingError("Positive tolerance and apply_vertical=True require a Rasterio resampling method.")
     if tolerance != 0 and Version(rio.__version__) < Version("1.5.0"):
         raise NotImplementedError("Setting tolerance requires Rasterio >= 1.5.")
 
@@ -290,7 +230,7 @@ def _check_reproj_georeferencing(
     grid_source: Any = source_raster
     if gcp_points or rpcs:
         if isinstance(resampling, (Interpolator, Reducer)):
-            raise ValueError("GCP/RPC reprojection requires a Rasterio resampling method.")
+            raise InvalidResamplingError("GCP/RPC reprojection requires a Rasterio resampling method.")
         georeferencing = {"gcps": gcp_points or None, "rpcs": rpcs}
         # Build a separate object because the raster's bounds property requires an affine transform
         # GDAL uses the image dimensions and GCPs/RPCs to calculate the area covered on the ground
@@ -334,8 +274,12 @@ def _check_reproj_nodata_dtype(
     else:
         src_nodata = force_source_nodata
         # Raise warning if a different nodata value exists for this raster than the forced one (not None)
-        if source_raster.nodata is not None:
-            warnings.warn(
+        existing_nodata = source_raster.nodata
+        same_nodata = src_nodata == existing_nodata
+        if existing_nodata is not None:
+            same_nodata = same_nodata or bool(np.isnan(src_nodata) and np.isnan(existing_nodata))
+        if existing_nodata is not None and not same_nodata:
+            _warn(
                 "Forcing source nodata value of {} despite an existing nodata value of {} in the raster. "
                 "To silence this warning, use self.set_nodata() before reprojection instead of forcing.".format(
                     force_source_nodata, source_raster.nodata
@@ -351,13 +295,13 @@ def _check_reproj_nodata_dtype(
             nodata = _default_nodata(dtype)
             # If nodata is already being used, raise a warning.
             if not source_raster.is_loaded:
-                warnings.warn(
+                _warn(
                     f"For reprojection, nodata must be set. Setting default nodata to {nodata}. You may "
                     f"set a different nodata with `nodata`."
                 )
 
             elif nodata in source_raster.data:
-                warnings.warn(
+                _warn(
                     f"For reprojection, nodata must be set. Default chosen value {nodata} exists in "
                     f"self.data. This may have unexpected consequences. Consider setting a different nodata with "
                     f"self.set_nodata()."
@@ -416,7 +360,7 @@ def _rio_reproject(src_arr: NDArrayNum, reproj_kwargs: dict[str, Any]) -> NDArra
 
     # Check reprojection is possible with nodata (boolean raster will be converted, so no need to check)
     if np.dtype(src_arr.dtype) != bool and (reproj_kwargs["src_nodata"] is None and np.sum(src_mask) > 0):
-        raise ValueError(
+        raise InvalidNodataError(
             "No nodata set, set one for the raster with self.set_nodata() or use a temporary one "
             "with `force_source_nodata`."
         )
@@ -430,7 +374,7 @@ def _rio_reproject(src_arr: NDArrayNum, reproj_kwargs: dict[str, Any]) -> NDArra
         if reproj_kwargs["resampling"] in [Resampling.nearest, "nearest"]:
             src_arr = src_arr.astype("uint8")  # type: ignore
         else:
-            warnings.warn(
+            _warn(
                 "Reprojecting a raster mask (boolean type) with a resampling method other than 'nearest', "
                 "results in the boolean array being converted to float during reprojection."
             )
@@ -487,13 +431,11 @@ def _rio_reproject(src_arr: NDArrayNum, reproj_kwargs: dict[str, Any]) -> NDArra
     reproj_kwargs.pop("dtype")
     reproj_kwargs.pop("dst_shape")
 
-    # Rasterio raises a warning that src_transform are not defined when multiple ones are passed during chunked ops
-    # (Dask/Multiproc), although this is not the case, maybe a bug upstream?
-    warnings.filterwarnings("ignore", category=rio.errors.NotGeoreferencedWarning)
-
     # XSCALE/YSCALE have been supported for a while, but not officially exposed in the API until Rasterio 1.5,
     # so we need to silence them in warnings to avoid noise for users
     with ExitStack() as stack:
+        # Rasterio can warn about missing transforms while using GCPs/RPCs in chunked operations
+        stack.enter_context(silence_rasterio_message(ignore_georeferencing=True))
         for option in ("SCALE", "RPC_", "SRC_METHOD", "MAX_GCP_ORDER", "APPLY_VERTICAL_SHIFT", "COORDINATE_OPERATION"):
             stack.enter_context(silence_rasterio_message(param_name=option))
         # Run reprojection
@@ -547,8 +489,6 @@ def _destination_grid_in_source_crs(
         rows.reshape(-1),
         cols.reshape(-1),
         transform=dst_transform,
-        area_or_point=None,
-        shift_area_or_point=False,
         force_offset="center",
     )
     centers = np.column_stack((center_x, center_y))
@@ -571,8 +511,6 @@ def _destination_grid_in_source_crs(
         corner_rows,
         corner_columns,
         transform=dst_transform,
-        area_or_point=None,
-        shift_area_or_point=False,
         force_offset="ul",
     )
     corners = np.column_stack((np.asarray(corner_x), np.asarray(corner_y))).reshape(-1, 4, 2)
@@ -685,15 +623,12 @@ def _reproject_grid_operator(
             target_x,
             target_y,
             transform=src_transform,
-            area_or_point=None,
             op=np.float64,
-            shift_area_or_point=False,
         )
-        # _xy2ij() measures from the upper-left corner; array values are located half a pixel inside each cell
-        source_indices = (source_rows - 0.5, source_cols - 0.5)
+        source_indices = (source_rows, source_cols)
 
     # Validate nodata handling and prepare outputs
-    propagation = _validate_nodata_propagation(nodata_propagation)
+    propagation = _check_nodata_propagation(nodata_propagation)
     output_bands: list[NDArrayNum] = []
     handling: NodataHandling | None = None
 
@@ -814,9 +749,7 @@ def _reproject_grid_operator(
                 source_band,
                 transform=src_transform,
                 points=(target_x, target_y),
-                area_or_point=None,
                 method=operator,
-                shift_area_or_point=False,
                 nodata_propagation=propagation,
                 array_indices=source_indices,
                 source_index_offset=source_index_offset,
@@ -837,8 +770,6 @@ def _reproject_grid_operator(
                     src_transform,
                     (target_x, target_y),
                     operator,
-                    area_or_point=None,
-                    shift_area_or_point=False,
                     nodata_propagation=propagation,
                     dist_nodata_spread=None,
                     neighborhood=neighborhood,
@@ -1178,14 +1109,12 @@ def _reproject_per_block(
 
     if isinstance(kwargs["resampling"], (Interpolator, Reducer)):
         operator = kwargs["resampling"]
-        propagation = _validate_nodata_propagation(kwargs.get("nodata_propagation", "nearest"))
+        propagation = _check_nodata_propagation(kwargs.get("nodata_propagation", "nearest"))
         # Error-model IDs refer to the full raster even when workers read a smaller source rectangle
         source_row, source_col = _xy2ij(
             src_transform.c,
             src_transform.f,
             transform=combined_meta["global_source_transform"],
-            area_or_point=None,
-            shift_area_or_point=False,
             op=np.float64,
         )
         operator_result = _reproject_grid_operator(
@@ -1201,7 +1130,10 @@ def _reproject_per_block(
             overlap_backend=kwargs.get("overlap_backend", "auto"),
             coverage=kwargs.get("coverage"),
             area_weighting=kwargs.get("area_weighting", "diagonal_bounds"),
-            source_index_offset=(int(round(np.asarray(source_row).item())), int(round(np.asarray(source_col).item()))),
+            source_index_offset=(
+                int(round(np.asarray(source_row).item() + 0.5)),
+                int(round(np.asarray(source_col).item() + 0.5)),
+            ),
             global_source_shape=combined_meta["global_source_shape"],
             source_band_offset=source_band_offset,
         )
@@ -1548,7 +1480,11 @@ def _reproject(
 
     # If resampling method undefined, default to the global system config
     if resampling is None:
-        resampling = config["reprojection_method"]
+        configured_method = config["raster_resampling_method"]
+        try:
+            resampling = _resampling_method_from_str(configured_method)
+        except ValueError:
+            resampling = _resampling_operator(configured_method)
 
     # 1/ Check and normalize match-grid inputs
 
@@ -1574,6 +1510,7 @@ def _reproject(
     )
 
     # 2/ Check user input for nodata and dtype
+    requested_nodata = nodata
     dtype, src_nodata, nodata = _check_reproj_nodata_dtype(
         source_raster=source_raster,
         nodata=nodata,
@@ -1591,8 +1528,8 @@ def _reproject(
         if nodata_propagation is None:
             nodata_propagation = "nearest" if isinstance(resampling, Interpolator) else "ignore"
         if isinstance(resampling, Reducer) and nodata_propagation.lower() == "nearest":
-            raise ValueError("Nearest-source nodata propagation requires an Interpolator.")
-        propagation = _validate_nodata_propagation(nodata_propagation)
+            raise InvalidResamplingError("Nearest-source nodata propagation requires an Interpolator.")
+        propagation = _check_nodata_propagation(nodata_propagation)
     if isinstance(resampling, Interpolator) and (
         window is not None or window_shape is not None or coverage is not None
     ):
@@ -1652,19 +1589,18 @@ def _reproject(
         reproj_kwargs.update(src_transform=None, **georeferencing)
 
     # 4/ Check if reprojection is needed, otherwise return source raster with warning
-    if not is_operator and _is_reproj_needed(src_shape=source_raster.shape, reproj_kwargs=reproj_kwargs):
-        original_nodata = source_raster.nodata if source_raster._is_xr and force_source_nodata is None else src_nodata
-        if (nodata == original_nodata) or (nodata is None):
+    if (
+        not is_operator
+        and force_source_nodata is None
+        and _is_reproj_needed(src_shape=source_raster.shape, reproj_kwargs=reproj_kwargs)
+    ):
+        original_nodata = source_raster.nodata
+        same_nodata = nodata == original_nodata
+        if nodata is not None and original_nodata is not None:
+            same_nodata = same_nodata or bool(np.isnan(nodata) and np.isnan(original_nodata))
+        if same_nodata or requested_nodata is None:
             if not silent:
-                warnings.warn("Output projection, bounds and grid size are identical -> returning self (not a copy!)")
-            return True, None, None, None, None
-
-        elif nodata is not None:
-            if not silent:
-                warnings.warn(
-                    "Only nodata is different, consider using the 'set_nodata()' method instead'\
-                ' -> returning self (not a copy!)"
-                )
+                _warn("Output projection, bounds and grid size are identical -> returning self (not a copy!)")
             return True, None, None, None, None
 
     # 5/ Perform reprojection
@@ -1831,14 +1767,19 @@ def _crop(
         final_window_disk = ref_win_disk.intersection(self_win_disk).round_lengths().round_offsets()
 
         # Round up to downsampling size, to match __init__
-        final_window_disk = rio.windows.round_window_to_full_blocks(
-            final_window_disk, ((source_raster._downsample, source_raster._downsample),)
-        )
+        if not isinstance(source_raster._downsample, dict):
+            final_window_disk = rio.windows.round_window_to_full_blocks(
+                final_window_disk, ((source_raster._downsample, source_raster._downsample),)
+            )
 
-        with ExitStack() as stack:
-            source = stack.enter_context(rio.open(source_raster.name))
-            if source_raster._downsample > 1:
-                raster = stack.enter_context(_open_downsampled_raster(source, source_raster._downsample))
+        assert source_raster.name is not None
+        with _open_raster_dataset(
+            source_raster.name,
+            filesystem=source_raster._filesystem,
+            overview_level=source_raster._overview_level,
+            downsample=source_raster._downsample,
+        ) as raster:
+            if source_raster._downsample != 1:
                 source_window = source_raster._out_window or rio.windows.Window(
                     0, 0, source_raster.width, source_raster.height
                 )
@@ -1854,7 +1795,7 @@ def _crop(
                     window=read_window,
                 )
             else:
-                crop_img = source.read(
+                crop_img = raster.read(
                     indexes=source_raster._bands,
                     masked=source_raster._masked,
                     window=final_window_disk,
@@ -1970,9 +1911,8 @@ def _multiproc_clip(
     }
     output = _write_multiproc_result(tasks, mp_config, file_metadata, tags=dict(source_raster.tags))
     if output._is_bigtiff():
-        warnings.warn(
+        _warn(
             "Due to the size of the output raster, it has been saved with a BigTIFF format.",
-            category=UserWarning,
         )
     return output
 
@@ -2014,7 +1954,7 @@ def _clip(
         output_nodata = source_raster.nodata
         if output_nodata is None and not source_raster.is_mask:
             output_nodata = _default_nodata(source_raster.dtype)
-            warnings.warn(f"No nodata value is defined; multiprocessing clip() will use the default {output_nodata}.")
+            _warn(f"No nodata value is defined; multiprocessing clip() will use the default {output_nodata}.")
         return _multiproc_clip(
             cast("Raster", source_raster),
             clipping_vector,

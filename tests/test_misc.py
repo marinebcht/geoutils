@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import builtins
 import os
 import re
+import sys
 import warnings
+from configparser import ConfigParser
+from pathlib import Path
+from typing import Any
 
 import geopandas as gpd
 import pytest
 import yaml  # type: ignore
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 import geoutils
@@ -15,7 +22,9 @@ from geoutils._misc import (
     copy_doc,
     deprecate,
     diff_environment_yml,
+    import_optional,
 )
+from geoutils.exceptions import GeoUtilsDeprecationWarning
 
 
 class TestMisc:
@@ -26,8 +35,8 @@ class TestMisc:
         fn_devenv = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "dev-environment.yml"))
 
         # Load the yml as dictionaries
-        yaml_env = yaml.safe_load(open(fn_env))
-        yaml_devenv = yaml.safe_load(open(fn_devenv))
+        yaml_env = yaml.safe_load(Path(fn_env).read_text())
+        yaml_devenv = yaml.safe_load(Path(fn_devenv).read_text())
 
         # Extract the dependencies values
         conda_dep_env = yaml_env["dependencies"]
@@ -53,6 +62,35 @@ class TestMisc:
         diff_conda_check = list(conda_names_env - conda_names_devenv)
         assert len(diff_conda_check) == 0
 
+    def test_dev_environment__match(self) -> None:
+        """Checks that setup.cfg dev dependencies are declared in dev-environment.yml for conda."""
+
+        # Expand the dev extra, including its referenced extras
+        project_root = Path(__file__).resolve().parents[1]
+        config = ConfigParser()
+        config.read(project_root / "setup.cfg")
+        requirements = config["options.extras_require"]["dev"].splitlines()
+        required_names = {canonicalize_name(Requirement(line).name) for line in requirements if line.strip()}
+
+        # Read Conda and pip declarations
+        with (project_root / "dev-environment.yml").open() as stream:
+            dependencies = yaml.safe_load(stream)["dependencies"]
+        declared_names = set()
+        for dependency in dependencies:
+            if isinstance(dependency, str):
+                name = re.split(r"[<>=!]", dependency, maxsplit=1)[0].strip()
+                declared_names.add(canonicalize_name(name))
+            else:
+                for requirement in dependency["pip"]:
+                    # Remove pip editable line
+                    if requirement.startswith("-e "):
+                        continue
+                    declared_names.add(canonicalize_name(Requirement(requirement).name))
+
+        # Compare names
+        missing_names = sorted(required_names - declared_names)
+        assert not missing_names, f"Development dependencies missing from dev-environment.yml: {missing_names}"
+
     @pytest.mark.parametrize("deprecation_increment", [-1, 0, 1, None])
     @pytest.mark.parametrize("details", [None, "It was completely useless!", "dunnowhy"])
     def test_deprecate(self, deprecation_increment: int | None, details: str | None) -> None:
@@ -65,7 +103,6 @@ class TestMisc:
         :param deprecation_increment: The version number relative to the current version.
         :param details: An optional explanation for the description.
         """
-        warnings.simplefilter("error")
 
         current_version = Version(Version(geoutils.__version__).base_version)
 
@@ -119,8 +156,11 @@ class TestMisc:
 
         # Expect either a warning or an exception with the right text.
         if should_warn:
-            with pytest.warns(DeprecationWarning, match="^" + text + "$"):
+            with pytest.warns(GeoUtilsDeprecationWarning, match="^" + text + "$") as emitted:
+                call_line = sys._getframe().f_lineno + 1
                 useless_func()
+            assert emitted[0].filename == __file__
+            assert emitted[0].lineno == call_line
         else:
             with pytest.raises(ValueError, match=re.escape(text)):
                 useless_func()
@@ -206,3 +246,68 @@ class TestMisc:
 
         # Check the worker stays usable
         _trim_process_memory()
+
+    @pytest.mark.parametrize(
+        "dependency,warning_module,category,warning_kind,filtered",
+        [
+            ("gpytorch", "torch.jit._script", FutureWarning, "unsupported", True),
+            ("gpytorch", "torch.jit._script", FutureWarning, "deprecated", True),
+            ("gstools", "torch.jit._script", FutureWarning, "unsupported", False),
+            ("gstools", "torch.jit._script", FutureWarning, "deprecated", False),
+            ("gpytorch", "another_module", FutureWarning, "unsupported", False),
+            ("gpytorch", "another_module", FutureWarning, "deprecated", False),
+            ("gpytorch", "torch.jit._script", FutureWarning, "other", False),
+            ("laspy", "laspy.vlrs.known", DeprecationWarning, "layout", False),
+            ("laspy", "another_module", DeprecationWarning, "layout", False),
+            ("laspy", "laspy.vlrs.known", FutureWarning, "layout", False),
+            ("gstools", "laspy.vlrs.known", DeprecationWarning, "layout", False),
+            ("laspy", "laspy.vlrs.known", DeprecationWarning, "other", False),
+        ],
+    )
+    def test_import_optional__warning(
+        self,
+        dependency: str,
+        warning_module: str,
+        category: type[Warning],
+        warning_kind: str,
+        filtered: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Checks that only known dependency warnings are suppressed during their imports."""
+
+        messages = {
+            "unsupported": "`torch.jit.script` is not supported in Python 3.14+ and may break. "
+            "Please switch to `torch.compile` or `torch.export`.",
+            "deprecated": "`torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.",
+            "layout": "Due to '_pack_', the 'ExtraBytesStruct' Structure will use memory layout compatible with MSVC.",
+            "other": "Another upstream warning",
+        }
+        message = messages[warning_kind]
+        imported = object()
+        original_import = builtins.__import__
+
+        def import_with_warning(name: str, *args: Any, **kwargs: Any) -> Any:
+            """Simulate an upstream import warning without loading optional packages."""
+
+            if name == dependency:
+                warnings.warn_explicit(message, category, filename="upstream.py", lineno=1, module=warning_module)
+                return imported
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", import_with_warning)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            original_filters = warnings.filters.copy()
+            assert import_optional(dependency) is imported
+            assert warnings.filters == original_filters
+            assert len(caught) == int(not filtered)
+
+            # Check warnings after import
+            warnings.warn_explicit(message, category, filename="upstream.py", lineno=2, module=warning_module)
+            assert len(caught) == 1 + int(not filtered)
+
+    def test_import_optional__error_missing_dependency(self) -> None:
+        """Checks an error is raised with installation guidance for a missing optional dependency."""
+
+        with pytest.raises(ImportError, match="Optional dependency '_geoutils_missing_dependency_' required"):
+            import_optional("_geoutils_missing_dependency_")

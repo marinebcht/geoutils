@@ -5,9 +5,10 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
+#
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+# http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -29,9 +30,9 @@ from scipy.interpolate import RectBivariateSpline, RegularGridInterpolator, grid
 from scipy.ndimage import binary_dilation, distance_transform_edt, map_coordinates
 from scipy.spatial import cKDTree
 
-from geoutils._config import config
 from geoutils._misc import import_optional
 from geoutils._typing import DTypeLike, NDArrayBool, NDArrayNum, Number
+from geoutils.exceptions import InvalidResamplingError
 from geoutils.operators.base import LinearCoefficients, LocalData
 from geoutils.operators.neighbours import (
     _GRID_QUERY_ROWS,
@@ -48,7 +49,6 @@ from geoutils.operators.nodata import (
     NodataSpread,
     _nodata_mask_distance,
     _nodata_spread_distance,
-    _validate_nodata_propagation,
 )
 from geoutils.operators.weighting import _local_error_data
 
@@ -154,7 +154,7 @@ class Interpolator:
                     weights = 1 / data.distances
                 return gu.operators.LinearCoefficients(weights / weights.sum())
 
-        errors = gu.ErrorStructure([gu.ErrorComponent("measurement", 2.0)])
+        errors = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 2.0)])
         summary = gu.uncertainty.propagate(
             raster.interp_at_points, error_structure=errors,
             operation_kwargs=dict(points=(x, y), method=SimpleInverseDistance(), as_array=True),
@@ -487,11 +487,11 @@ class ScipyInterpolator(Interpolator):
         """
 
         if method not in ("nearest", "linear", "cubic", "quintic", "slinear", "pchip", "splinef2d"):
-            raise ValueError("Unknown SciPy interpolation method.")
+            raise InvalidResamplingError("Unknown SciPy interpolation method.")
         # A subclass can replace predict(), so only built-in classes impose SciPy's neighborhood restrictions
         is_builtin = type(self) in (ScipyInterpolator, Linear, Cubic)
         if is_builtin and isinstance(neighborhood, PointNeighbours) and method not in ("nearest", "linear", "cubic"):
-            raise ValueError("PointNeighbours requires a nearest, linear, or cubic SciPy method.")
+            raise InvalidResamplingError("PointNeighbours requires a nearest, linear, or cubic SciPy method.")
         self.method = method
         self.interpolation_order = INTERPOLATION_ORDERS[method]
         super().__init__(neighborhood=neighborhood)
@@ -536,7 +536,7 @@ class ScipyInterpolator(Interpolator):
                 engine=engine,
             )
         if engine == "numba":
-            raise ValueError(f"The Numba gridding engine does not support resampling={self.method!r}.")
+            raise InvalidResamplingError(f"The Numba gridding engine does not support resampling={self.method!r}.")
         return _grid_triangulation_scipy(
             points,
             values,
@@ -764,7 +764,7 @@ class RasterConvolution(Interpolator):
         """
 
         if kernel not in ("cubic", "cubic_spline", "lanczos"):
-            raise ValueError("Raster convolution kernel must be 'cubic', 'cubic_spline', or 'lanczos'.")
+            raise InvalidResamplingError("Raster convolution kernel must be 'cubic', 'cubic_spline', or 'lanczos'.")
         super().__init__()
         self.kernel = kernel
         self.radius = 3 if kernel == "lanczos" else 2
@@ -815,7 +815,7 @@ def _resolve_interpolator(method: ScipyInterpolationMethod | Interpolator) -> In
         return Cubic()
     if method in INTERPOLATION_ORDERS:
         return ScipyInterpolator(method=cast(ScipyInterpolationMethod, method))
-    raise ValueError(f"Unknown interpolation method: {method!r}.")
+    raise InvalidResamplingError(f"Unknown interpolation method: {method!r}.")
 
 
 def _regular_interpolation_method(method: ScipyInterpolationMethod | Interpolator) -> ScipyInterpolationMethod | None:
@@ -843,9 +843,13 @@ def _resolve_irregular_interpolator(
         method.validate_geospatial_support(2)
     if isinstance(method, Interpolator):
         if isinstance(method, RasterConvolution):
-            raise ValueError("Point gridding does not support raster convolution; a regular raster grid is required.")
+            raise InvalidResamplingError(
+                "Point gridding does not support raster convolution; a regular raster grid is required."
+            )
         if type(method) is ScipyInterpolator and method.method not in ("nearest", "linear", "cubic"):
-            raise ValueError(f"Point gridding does not support the regular-grid SciPy method {method.method!r}.")
+            raise InvalidResamplingError(
+                f"Point gridding does not support the regular-grid SciPy method {method.method!r}."
+            )
         return method
 
     # IDW exponent from grid(); other names share the regular interpolation classes
@@ -883,8 +887,6 @@ class _RegularGridPrediction(Interpolator):
         dtype: DTypeLike,
         transform: rio.transform.Affine,
         method: ScipyInterpolationMethod,
-        area_or_point: Literal["Area", "Point"] | None,
-        shift_area_or_point: bool | None,
         nodata_propagation: NodataPropagation,
     ) -> None:
         """Store the original raster layout and interpolation options for repeated error draws."""
@@ -894,8 +896,6 @@ class _RegularGridPrediction(Interpolator):
         self.dtype = _interp_output_dtype(dtype)
         self.transform = transform
         self.method = method
-        self.area_or_point = area_or_point
-        self.shift_area_or_point = shift_area_or_point
         self.nodata_propagation = nodata_propagation
 
     def predict(self, data: LocalData) -> float:
@@ -928,19 +928,15 @@ class _RegularGridPrediction(Interpolator):
                 local.coordinates[:, 0],
                 local.coordinates[:, 1],
                 transform=self.transform,
-                area_or_point=None,
-                shift_area_or_point=False,
                 op=np.float64,
             )
-            source[np.floor(rows).astype(int), np.floor(cols).astype(int)] = local.values
+            source[np.rint(rows).astype(int), np.rint(cols).astype(int)] = local.values
             targets = np.asarray([data[index].target for index in indexes])
             values = _interp_points_base(
                 source,
                 self.transform,
                 (targets[:, 0], targets[:, 1]),
                 method=self.method,
-                area_or_point=self.area_or_point,
-                shift_area_or_point=self.shift_area_or_point,
                 nodata_propagation=self.nodata_propagation,
             )
             output[indexes] = values
@@ -1062,16 +1058,14 @@ def _interpn_interpolator(
     fill_value: Number = np.nan,
     bounds_error: bool = False,
     dist_nodata_spread: NodataSpread | None = None,
-    method: ScipyInterpolationMethod | None = None,
+    method: ScipyInterpolationMethod = "linear",
     nodata_propagation: NodataPropagation = "nearest",
 ) -> Callable[[tuple[NDArrayNum, NDArrayNum]], NDArrayNum]:
     """
     Create a SciPy interpolator and apply the chosen nodata rule.
 
     By default, the result is nodata when its nearest source cell is invalid (as in GDAL). A distance choice extends
-    the mask around nodata cells, while "propagate" masks results that use a nodata source value. The method and
-    default nodata choice can be configured with geoutils.config["interpolation_method"] and
-    geoutils.config["interpolation_nodata_handling"].
+    the mask around nodata cells, while "propagate" masks results that use a nodata source value.
 
     Gives the exact same result as scipy.interpolate.interpn, and allows interpolator to be re-used if required (
     for speed).
@@ -1085,13 +1079,11 @@ def _interpn_interpolator(
     https://github.com/scipy/scipy/blob/44e4ebaac992fde33f04638b99629d23973cb9b2/scipy/interpolate/_rgi.py#L743.
     """
 
-    # If interpolation method undefined, default to the global system config
-    if method is None:
-        method = config["interpolation_method"]
+    from geoutils._dispatch import _check_nodata_propagation
 
     # Select the mask from the chosen nodata rule or distance
     order = INTERPOLATION_ORDERS[method]
-    propagation = _validate_nodata_propagation(nodata_propagation)
+    propagation = _check_nodata_propagation(nodata_propagation)
     mask_distance = _nodata_mask_distance(
         order=order,
         nodata_propagation=propagation,
@@ -1529,7 +1521,7 @@ def _as_fitted_variogram(model: Variogram | VariogramModel) -> Variogram:
 
     if isinstance(model, Variogram):
         if model.model is None:
-            raise ValueError("Kriging requires a fitted Variogram model.")
+            raise InvalidResamplingError("Kriging requires a fitted Variogram model.")
         return model
     if not isinstance(model, VariogramModel):
         raise TypeError("Kriging model must be a fitted Variogram or VariogramModel.")
@@ -1602,7 +1594,7 @@ class Kriging(Interpolator):
         self.variogram = _as_fitted_variogram(model)
         assert self.variogram.model is not None
         if backend not in {"gstools", "gpytorch"}:
-            raise ValueError("Kriging backend must be 'gstools' or 'gpytorch'.")
+            raise InvalidResamplingError("Kriging backend must be 'gstools' or 'gpytorch'.")
         if max_overlap is not None and (
             isinstance(max_overlap, (bool, np.bool_)) or not np.isfinite(max_overlap) or max_overlap <= 0
         ):

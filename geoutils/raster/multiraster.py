@@ -20,7 +20,6 @@
 
 from __future__ import annotations
 
-import warnings
 from typing import Any, Callable
 
 import numpy as np
@@ -30,7 +29,9 @@ from packaging.version import Version
 
 from geoutils._misc import deprecate
 from geoutils._typing import NDArrayNum
-from geoutils.projtools import align_bounds, merge_bounds
+from geoutils.exceptions import _warn
+from geoutils.multiproc.mparray import MultiprocConfig
+from geoutils.projtools import _get_bounds_projected, align_bounds, merge_bounds
 from geoutils.raster.raster import Raster, RasterType, _default_nodata
 
 
@@ -84,15 +85,12 @@ def load_multiple_rasters(
     if crop:
         # Check that intersection is not void (changed to NaN instead of empty tuple end 2022)
         if intersection == () or all(np.isnan(i) for i in intersection):
-            warnings.warn("Intersection is void, returning unloaded rasters.")
+            _warn("Intersection is void, returning unloaded rasters.")
             return output_rst
 
         for i, rst in enumerate(output_rst):
-            # Calculate bounds in rst's CRS
-            # rasterio's default for densify_pts is too low for very large images, set a default of 5000
-            new_bounds = rio.warp.transform_bounds(
-                ref_crs, rst.crs, intersection[0], intersection[1], intersection[2], intersection[3], densify_pts=5000
-            )
+            # Project the intersection edges using the configured densification
+            new_bounds = _get_bounds_projected(rio.coords.BoundingBox(*intersection), in_crs=ref_crs, out_crs=rst.crs)
             # Ensure bounds align with the original ones, to avoid resampling at this stage
             new_bounds = align_bounds(rst.transform, new_bounds)
             output_rst[i] = output_rst[i].crop(new_bounds)
@@ -125,9 +123,6 @@ def load_multiple_rasters(
     return output_rst
 
 
-from geoutils.multiproc.mparray import MultiprocConfig
-
-
 def stack(
     rasters: list[RasterType],
     reference: int | RasterType = 0,
@@ -151,7 +146,8 @@ def stack(
     :param rasters: List of rasters to be stacked.
     :param reference: Index of reference raster in the list or separate reference raster.
         Defaults to the first raster in the list.
-    :param resampling_method: Resampling method for reprojection.
+    :param resampling_method: Resampling method for reprojection. Defaults to "linear". Can be configured
+        globally with geoutils.config["raster_resampling_method"].
     :param use_ref_bounds: If True, will use reference bounds, otherwise will use maximum bounds of all rasters.
 
     :returns: The merged raster with same CRS and resolution (and optionally bounds) as the reference.
@@ -178,7 +174,7 @@ def stack(
             return_rio_bbox=True,
         )
 
-    lazy = da is not None and any(isinstance(r.data, da.Array) for r in rasters)
+    # lazy = da is not None and any(isinstance(r.data, da.Array) for r in rasters)
 
     from geoutils.raster.transformation import _check_reproj_nodata_dtype
 
@@ -188,19 +184,19 @@ def stack(
 
     # Make a data list and add all the reprojected rasters into it.
     data: list[NDArrayNum] = []
-    from contextlib import ExitStack, contextmanager
+    # from contextlib import ExitStack, contextmanager
 
-    total_bands = sum(r.count for r in rasters)
+    # total_bands = sum(r.count for r in rasters)
 
-    for r, raster in enumerate(rasters):
+    for raster in rasters:
         # Reproject to reference grid
-
+        # Omit an unset reference nodata so unchanged grids can be copied below
         reprojected_raster = raster.reproject(
             bounds=dst_bounds,
             res=reference_raster.res,
             crs=reference_raster.crs,
             dtype=reference_raster.data.dtype,
-            nodata=nodata,
+            nodata=reference_raster.nodata,
             resampling=resampling_method,
             silent=True,
             mp_config=mp_config,
@@ -237,13 +233,13 @@ def stack(
             nodata = _default_nodata(data.dtype)
         data[np.isnan(data)] = nodata  # type: ignore
 
-        # Save as Raster - needed as some child classes may not accept multiple bands
-        r = Raster.from_array(
-            data=data,
-            transform=rio.transform.from_bounds(*dst_bounds, width=data[0].shape[1], height=data[0].shape[0]),
-            crs=reference_raster.crs,
-            nodata=nodata,
-        )
+    # Save as Raster - needed as some child classes may not accept multiple bands
+    r = Raster.from_array(
+        data=data,
+        transform=rio.transform.from_bounds(*dst_bounds, width=data[0].shape[1], height=data[0].shape[0]),
+        crs=reference_raster.crs,
+        nodata=nodata,
+    )
 
     return r
 
@@ -286,7 +282,8 @@ def merge_rasters(
         Defaults to the first raster in the list.
     :param merge_algorithm: Reductor function (or list of functions) to merge the rasters with. Defaults to the mean.
         If several algorithms are provided, each result is returned as a separate band.
-    :param resampling_method: Resampling method for reprojection.
+    :param resampling_method: Resampling method for reprojection. Defaults to "linear". Can be configured
+        globally with geoutils.config["raster_resampling_method"].
     :param use_ref_bounds: If True, will use reference bounds, otherwise will use maximum bounds of all rasters.
 
     :returns: The merged raster with same CRS and resolution (and optionally bounds) as the reference.
@@ -328,15 +325,16 @@ def merge_rasters(
     # Try to use the keyword axis=0 for the merging algorithm (if it's a numpy ufunc).
     merged_data = []
     is_dask = isinstance(raster_stack.data, da.Array)
-    print("avant", raster_stack.data)
+
     for algo in merge_algorithm:
         if is_dask:
             out = da.map_blocks(
-                lambda x: algo(x, axis=0),
+                lambda x, algo=algo: algo(x, axis=0),
                 raster_stack.data,
                 drop_axis=0,
                 dtype=raster_stack.dtype,
             )
+
             merged_data.append(out)
         else:
             try:
@@ -355,6 +353,7 @@ def merge_rasters(
             nodata = reference_raster.nodata
         else:
             nodata = _default_nodata(merged_data.dtype)
+
         from geoutils.raster.xr_accessor import DataArrayRasterAccessor
 
         merged_raster = DataArrayRasterAccessor.from_array(

@@ -5,9 +5,10 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
+#
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+# http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -27,6 +28,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.distance import pdist
 
 from geoutils._typing import NDArrayBool, NDArrayNum
+from geoutils.exceptions import InvalidResamplingError
 from geoutils.operators.base import LinearCoefficients, LocalData
 from geoutils.operators.neighbours import GridNeighbours, PointNeighbours, _grid_radius_scipy
 from geoutils.operators.nodata import NodataHandling
@@ -144,7 +146,7 @@ class Reducer:
 
                 return gu.operators.LinearCoefficients(np.ones(len(data.values)))
 
-        errors = gu.ErrorStructure([gu.ErrorComponent("measurement", 2.0)])
+        errors = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 2.0)])
         summary = gu.uncertainty.propagate(
             raster.resample_at_points, error_structure=errors,
             operation_kwargs=dict(points=(x, y), method=WindowSum(), as_array=True),
@@ -284,7 +286,9 @@ class Reducer:
         if engine == "numba":
             # Average point spacing needs complete neighborhood membership retained by the SciPy engine
             if method == "average_distance_pts":
-                raise ValueError("The Numba gridding engine does not support resampling='average_distance_pts'.")
+                raise InvalidResamplingError(
+                    "The Numba gridding engine does not support resampling='average_distance_pts'."
+                )
 
             x_coords, y_coords = grid_coords
             return _grid_radius_statistic_numba(

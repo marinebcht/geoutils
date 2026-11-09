@@ -9,6 +9,7 @@ import tempfile
 import warnings
 from importlib.util import find_spec
 from pathlib import Path
+from typing import Any
 
 import geopandas as gpd
 import numpy as np
@@ -92,12 +93,11 @@ class TestPointCloud:
         assert pc.data_name is None
         assert_geodataframe_equal(pc.gdf, self.gdf3)
 
-    def test_init_from_file__lazy(self) -> None:
+    def test_init_from_file__lazy(self, tmp_path: Path) -> None:
         """Check that non-LAS file-backed point clouds load data only when requested."""
 
         # Write a non-LAS source whose metadata can be inspected independently
-        temp_dir = tempfile.TemporaryDirectory()
-        temp_file = os.path.join(temp_dir.name, "test.gpkg")
+        temp_file = os.path.join(tmp_path, "test.gpkg")
         self.gdf1.to_file(temp_file)
 
         # Construction records the source path without retaining the full dataframe
@@ -116,32 +116,34 @@ class TestPointCloud:
         assert np.array_equal(pc.data, self.gdf1["b1"].values)
         assert pc.is_loaded
 
-    def test_init__downsample(self) -> None:
+    @pytest.mark.parametrize("downsample", [4, {"factor": 4}, {"size": 25}])
+    def test_init__downsample(self, downsample: Any) -> None:
         """Checks that a point cloud opening respects input downsampling."""
 
         # Downsample a loaded dataframe by a factor of four
         dataframe = _point_grid()
-        pointcloud = gu.PointCloud(dataframe, data_name="value", downsample=4)
+        pointcloud = gu.PointCloud(dataframe, data_name="value", downsample=downsample)
         expected = gu.PointCloud(dataframe, data_name="value").subsample(25, random_state=0)
 
         # Exact equality check
         assert pointcloud.point_count == 25
         assert_geodataframe_equal(pointcloud.gdf.reset_index(drop=True), expected.gdf.reset_index(drop=True))
 
-    def test_init__downsample_lazy_file(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("downsample,size", [(4, 25), ({"factor": 4}, 25), ({"size": 25}, 25), ({"size": 1}, 1)])
+    def test_init__downsample_lazy_file(self, tmp_path: Path, downsample: Any, size: int) -> None:
         """Checks that a file-backed point cloud loads its reduced row count."""
 
         # Request downsampling and check file stays unloaded
         filename = tmp_path / "points.gpkg"
         _point_grid().to_file(filename, index=False)
-        pointcloud = gu.PointCloud(filename, data_name="value", downsample=4)
+        pointcloud = gu.PointCloud(filename, data_name="value", downsample=downsample)
         assert not pointcloud.is_loaded
-        assert pointcloud.point_count == 25
+        assert pointcloud.point_count == size
 
         # Loading later applies the subsampling
         pointcloud.load()
         assert pointcloud.is_loaded
-        assert pointcloud.point_count == 25
+        assert pointcloud.point_count == size
 
     @pytest.mark.parametrize("downsample", [0, -1, np.inf, "wrong"])
     def test_open_pointcloud__error_downsample(self, downsample: object) -> None:
@@ -149,6 +151,30 @@ class TestPointCloud:
 
         with pytest.raises((TypeError, ValueError), match="downsample must be"):
             gu.PointCloud(_point_grid(2), data_name="value", downsample=downsample)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("level", [0, 1, range(2), 99])
+    def test_init__copc_level_crop(self, copc_file: Path, level: int | range) -> None:
+        """Checks that deferred crops and copies select points only from the requested COPC levels."""
+
+        # Crop a quadrant of the selected points
+        source = gu.PointCloud(copc_file, level=level)
+        expected = gu.open_pointcloud(copc_file, level=level, as_object_type="geodataframe", load=True)
+        left, bottom, right, top = source.bounds
+        bounds = (left, bottom, (left + right) / 2, (bottom + top) / 2)
+        cropped = gu.PointCloud(source).crop(bounds)
+        assert not source.is_loaded and not cropped.is_loaded
+
+        np.testing.assert_array_equal(cropped.to_array(), expected.pc.crop(bounds).pc.to_array())
+        assert not source.is_loaded
+
+    @pytest.mark.parametrize("as_cloud", [False, True])
+    def test_init__error_level_without_copc_file(self, as_cloud: bool) -> None:
+        """Checks an error is raised for COPC level selection on an in-memory point cloud."""
+
+        points = _point_grid(2)
+        source = gu.PointCloud(points, data_name="value") if as_cloud else points
+        with pytest.raises(ValueError, match="only supported for COPC"):
+            gu.PointCloud(source, data_name="value", level=0)
 
     def test_point_count__unknown_file_metadata_stays_unloaded(self, tmp_path: pathlib.Path) -> None:
         """Checks that an unknown cached point count is read without loading point data."""
@@ -546,7 +572,7 @@ class TestPointCloud:
         "rename_geometry": {"col": "lol"},
     }
 
-    def test_to_las(self) -> None:
+    def test_to_las(self, tmp_path: Path) -> None:
 
         # Import optional laspy or skip test
         pytest.importorskip("laspy")
@@ -555,10 +581,9 @@ class TestPointCloud:
         pc1 = PointCloud(self.gdf1, data_name="b1")
 
         # Temporary folder
-        temp_dir = tempfile.TemporaryDirectory()
 
         # Save file to temporary file, with defaults opts
-        temp_file = os.path.join(temp_dir.name, "test.las")
+        temp_file = os.path.join(tmp_path, "test.las")
         pc1.to_las(temp_file)
         saved1 = gu.PointCloud(temp_file)
 
@@ -572,7 +597,7 @@ class TestPointCloud:
         pc2 = PointCloud(self.gdf2, data_name="b1")
 
         # Save file to temporary file, with defaults opts
-        temp_file = os.path.join(temp_dir.name, "test2.las")
+        temp_file = os.path.join(tmp_path, "test2.las")
         pc2.to_las(temp_file)
         saved2 = gu.PointCloud(temp_file)
         saved2.load(["Z", "b2"])
@@ -1111,7 +1136,6 @@ class TestArithmetic:
     @pytest.mark.parametrize("dtype", ["float32", "uint8", "int32"])
     def test_numpy_functions(self, dtype: str) -> None:
         """Test how rasters can be used as/with numpy arrays."""
-        warnings.simplefilter("error")
 
         # Create an array of unique values starting at 0 and ending at 24
         array = np.arange(25, dtype=dtype)
@@ -1276,9 +1300,7 @@ class TestArrayInterface:
             com_dtype = np.dtype("O")
 
         # Catch warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=RuntimeWarning)
-
+        with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             print(pc.data)
 
             # Check if our input dtype is possible on this ufunc, if yes check that outputs are identical
@@ -1350,8 +1372,7 @@ class TestArrayInterface:
             com_dtype_tuple = (com_dtype1, com_dtype2)
 
         # Catch warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=RuntimeWarning)
+        with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             # Check if both our input dtypes are possible on this ufunc, if yes check that outputs are identical
             if com_dtype_tuple in [(np.dtype(t[0]), np.dtype(t[1])) for t in ufunc.types]:  # noqa
                 # For a single output
@@ -1402,9 +1423,7 @@ class TestArrayInterface:
         # com_dtype = np.find_common_type([dtype] + [arrfunc.types[0][0]], [])
 
         # Catch warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=RuntimeWarning)
-
+        with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             if "percentile" in arrfunc_str:
                 args = (80.0,)
             elif "quantile" in arrfunc_str:
@@ -1451,9 +1470,7 @@ class TestArrayInterface:
         arrfunc = getattr(np, arrfunc_str)
 
         # Catch warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=RuntimeWarning)
-
+        with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             # Compute outputs
             output_pc = arrfunc(pc1, pc2)
             output_arr = arrfunc(pc1.data, pc2.data)

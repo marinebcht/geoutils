@@ -39,6 +39,7 @@ from geoutils._dispatch import (
 )
 from geoutils._misc import import_optional
 from geoutils._typing import NDArrayNum
+from geoutils.exceptions import InvalidGridError, InvalidResamplingError
 from geoutils.multiproc.chunked import ChunkedGeoGrid, GeoGrid, normalize_chunks
 from geoutils.multiproc.mparray import (
     MultiprocConfig,
@@ -59,7 +60,7 @@ from geoutils.operators.nodata import (
     _resolve_nodata_handling,
 )
 from geoutils.operators.reducer import _IRREGULAR_REDUCER_TYPES, IrregularReductionMethod, Reducer
-from geoutils.pointcloud.loading import (
+from geoutils.pointcloud.io import (
     _concat_point_parts,
     _filter_dask_points_by_bounds,
     _load_pointcloud_bounds,
@@ -99,7 +100,7 @@ def _resolve_gridding_operator(
         )
     if method in _IRREGULAR_REDUCER_TYPES:
         return _IRREGULAR_REDUCER_TYPES[cast(IrregularReductionMethod, method)]()
-    raise ValueError(f"Unknown gridding resampling method: {method!r}.")
+    raise InvalidResamplingError(f"Unknown gridding resampling method: {method!r}.")
 
 
 def _gridding_nodata_spread(method: GriddingMethod, nodata_handling: NodataChoice | None) -> int | None:
@@ -115,7 +116,7 @@ def _gridding_nodata_spread(method: GriddingMethod, nodata_handling: NodataChoic
         if nodata_handling is None:
             nodata_handling = "ignore"
         elif isinstance(nodata_handling, str) and nodata_handling.lower() == "nearest":
-            raise ValueError("Nearest-source nodata handling requires an Interpolator.")
+            raise InvalidResamplingError("Nearest-source nodata handling requires an Interpolator.")
     order = operator.interpolation_order if isinstance(operator, Interpolator) else None
     return _resolve_nodata_handling(nodata_handling=nodata_handling, order=order)[1]
 
@@ -131,14 +132,14 @@ def _grid_resolution(
     elif grid_res is not None:
         res_x = abs(grid_res[0])
     else:
-        raise ValueError("At least two X coordinates or an explicit grid resolution are required.")
+        raise InvalidGridError("At least two X coordinates or an explicit grid resolution are required.")
 
     if len(grid_coords[1]) > 1:
         res_y = float(np.abs(grid_coords[1][1] - grid_coords[1][0]))
     elif grid_res is not None:
         res_y = abs(grid_res[1])
     else:
-        raise ValueError("At least two Y coordinates or an explicit grid resolution are required.")
+        raise InvalidGridError("At least two Y coordinates or an explicit grid resolution are required.")
     return res_x, res_y
 
 
@@ -178,6 +179,8 @@ def _grid_pointcloud(
         nearest source point is missing. ``"ignore"`` uses available finite values; ``"propagate"`` masks cells
         using a missing source. Reducers default to ``"ignore"`` and cannot use ``"nearest"``. A non-negative
         integer or half-order choice masks cells within that distance of missing source values.
+        Interpolators default to "nearest". Can be configured globally with
+        geoutils.config["interpolation_nodata_handling"].
     :param grid_res: Grid resolution, used for chunks with a single row or column.
     :param distance_power: Distance exponent used for inverse-distance weighting (defaults to 2).
     :param min_points: Minimum number of finite points required inside a circular neighborhood (defaults to 1).
@@ -203,9 +206,9 @@ def _grid_pointcloud(
     engine_method = _get_builtin_gridding_method(operator, default_neighborhood_only=False)
     reducer_neighborhood = _resolve_point_neighbours_for_reducer(operator) if isinstance(operator, Reducer) else None
     if engine == "numba" and engine_method is None:
-        raise ValueError("The Numba gridding engine only supports built-in operators.")
+        raise InvalidResamplingError("The Numba gridding engine only supports built-in operators.")
     if engine == "numba" and engine_method in ("linear", "cubic", "average_distance_pts"):
-        raise ValueError(f"The Numba gridding engine does not support resampling={resampling!r}.")
+        raise InvalidResamplingError(f"The Numba gridding engine does not support resampling={resampling!r}.")
     if engine == "numba":
         # Fail before building a lazy graph if the requested optional engine is unavailable
         import_optional("numba")
@@ -222,7 +225,7 @@ def _grid_pointcloud(
         if nodata_handling is None:
             nodata_handling = "ignore"
         elif isinstance(nodata_handling, str) and nodata_handling.lower() == "nearest":
-            raise ValueError("Nearest-source nodata handling requires an Interpolator.")
+            raise InvalidResamplingError("Nearest-source nodata handling requires an Interpolator.")
     order = operator.interpolation_order if isinstance(operator, Interpolator) else None
     propagation, spread_distance = _resolve_nodata_handling(nodata_handling=nodata_handling, order=order)
 
@@ -299,7 +302,9 @@ def _grid_pointcloud(
     aligned_dem = np.flip(aligned_dem, axis=0)
 
     # Derive output transform from input grid
-    transform_from_coords = rio.transform.from_origin(min(grid_coords[0]), max(grid_coords[1]), res_x, res_y)
+    transform_from_coords = rio.transform.from_origin(
+        min(grid_coords[0]) - res_x / 2, max(grid_coords[1]) + res_y / 2, res_x, res_y
+    )
 
     return aligned_dem, transform_from_coords
 
@@ -369,7 +374,7 @@ def _grid_pointcloud_on_geogrid(
     if len(pc) == 0:
         return np.full(geogrid.shape, np.nan, dtype=np.float64)
 
-    grid_coords = _coords(transform=geogrid.transform, shape=geogrid.shape, grid=False, area_or_point=None)
+    grid_coords = _coords(transform=geogrid.transform, shape=geogrid.shape, grid=False)
     gridding_kwargs = kwargs.copy()
     if gridding_func is _grid_pointcloud:
         gridding_kwargs["grid_res"] = geogrid.res
@@ -665,7 +670,7 @@ def _grid_pointcloud_to_raster(
             and isinstance(nodata_handling, str)
             and nodata_handling.lower() == "nearest"
         ):
-            raise ValueError("Nearest-source nodata handling requires an Interpolator.")
+            raise InvalidResamplingError("Nearest-source nodata handling requires an Interpolator.")
         _gridding_nodata_spread(resampling, nodata_handling=nodata_handling)
 
     # In-memory calls can use SciPy threads while each parallel output task stays single-threaded

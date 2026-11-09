@@ -18,6 +18,7 @@ from shapely.geometry import box
 
 import geoutils as gu
 from geoutils._typing import NDArrayNum
+from geoutils.exceptions import CRSMismatchError, GridMismatchError, NoValidDataError, PointsMismatchError
 from geoutils.multiproc import MultiprocConfig
 
 
@@ -104,7 +105,7 @@ class TestCosample:
             second,
             **target,
             grid_method="mean",
-            grid_kwargs={"dist_nodata_pixel": 0.4, "min_points": 2},
+            grid_kwargs={"radius": 0.4, "min_points": 2},
             auxiliary={"offset": point_values + 10},
             auxiliary_at="other" if caller == "raster" else "self",
             mask=keep,
@@ -833,7 +834,7 @@ class TestCosampleChunked:
 
         # 1/ Prepare distinguishable values on a target grid and two shifted auxiliary grids
         # Different offsets expose an intermediate temporary raster files being overwritten by a later spatial operation
-        rows, columns = np.indices((12, 15))
+        rows, columns = np.indices((7, 9))
         values = (10 * rows + columns).astype(float)
         raster = _raster(values)
         points = _raster(values + 1000).to_pointcloud()
@@ -959,7 +960,7 @@ class TestCosampleChunked:
 
     @pytest.mark.parametrize(
         "mask_type,chunks,workers",
-        [("array", (4, 5), False), ("raster", (5, 4), False), ("vector", (4, 5), True)],
+        [("array", (7, 8), False), ("raster", (8, 7), False), ("vector", (7, 8), True)],
     )
     def test_cosample__multiproc_raster_matches_in_memory_and_dask(
         self, mask_type: str, chunks: tuple[int, int], workers: bool, tmp_path: Path, request: pytest.FixtureRequest
@@ -1001,7 +1002,7 @@ class TestCosampleChunked:
         # 2/ Calculate in-memory and differently chunked Dask references through the public method
         eager = first.cosample(second, auxiliary={"scaled": (auxiliary, 2), "raw": raw_auxiliary}, mask=mask, **options)
         expected = eager.data.filled(np.nan)
-        for rows, columns in ((4, 5), (5, 4)):
+        for rows, columns in ((7, 8), (8, 7)):
             lazy_first = first.to_xarray().chunk({"y": rows, "x": columns})
             lazy_second = second.to_xarray().chunk({"y": columns, "x": rows})
             lazy_auxiliary = auxiliary.to_xarray().chunk({"y": rows, "x": columns})
@@ -1581,7 +1582,7 @@ class TestCosampleErrors:
 
         monkeypatch.setattr(gu.Raster, "reproject", unexpected_raster_operation)
         monkeypatch.setattr(gu.Raster, "interp_at_points", unexpected_raster_operation)
-        with pytest.raises(ValueError, match="ordered support coordinates"):
+        with pytest.raises(PointsMismatchError, match="ordered support coordinates"):
             raster.cosample(points, auxiliary={"extra": auxiliary}, align="reproject")
 
     @pytest.mark.parametrize("lazy_input", ["self", "other", "auxiliary", "mask", "at"])
@@ -1651,9 +1652,9 @@ class TestCosampleErrors:
         # Remove every available raster pixel or point through the user mask
         raster = _raster(np.arange(12, dtype=float).reshape(3, 4))
         points = raster.to_pointcloud()
-        with pytest.raises(ValueError, match="no finite data common"):
+        with pytest.raises(NoValidDataError, match="no finite data common"):
             raster.cosample(raster, mask=np.zeros(raster.shape, dtype=bool))
-        with pytest.raises(ValueError, match="no finite data common"):
+        with pytest.raises(NoValidDataError, match="no finite data common"):
             points.cosample(points, mask=np.zeros(len(points.gdf), dtype=bool))
 
     def test_cosample__error_grid_crs_alignment(self) -> None:
@@ -1664,7 +1665,7 @@ class TestCosampleErrors:
         points = raster.to_pointcloud().reproject(crs=4326)
 
         # Require an explicit request before moving the points back onto the raster grid
-        with pytest.raises(ValueError, match="support CRS"):
+        with pytest.raises(CRSMismatchError, match="support CRS"):
             raster.cosample(points, raster_point_mode="grid_points", grid_method="nearest")
 
     @pytest.mark.parametrize("at", ["self", "other", "explicit"])
@@ -1677,5 +1678,5 @@ class TestCosampleErrors:
         selected_at = second if at == "explicit" else at
 
         # Reject the mismatched grids while alignment is disabled
-        with pytest.raises(ValueError, match="does not share"):
+        with pytest.raises(GridMismatchError, match="does not share"):
             first.cosample(second, at=selected_at)

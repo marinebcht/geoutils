@@ -5,9 +5,16 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
+#
 # You may obtain a copy of the License at
 #
 # http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Fill missing raster values from neighboring valid data."""
 
@@ -19,6 +26,7 @@ import numpy as np
 from rasterio.fill import fillnodata as rio_fillnodata
 
 from geoutils._typing import MArrayNum, NDArrayBool
+from geoutils.exceptions import InvalidResamplingError
 from geoutils.raster.array import _as_bands, _masked_raster_data, _processing_mask
 
 if TYPE_CHECKING:
@@ -43,7 +51,7 @@ def _fill_nodata(
     ):
         raise ValueError("Argument 'smoothing_iterations' must be a non-negative integer.")
     if interpolation not in ("inv_dist", "nearest"):
-        raise ValueError("Argument 'interpolation' must be 'inv_dist' or 'nearest'.")
+        raise InvalidResamplingError("Argument 'interpolation' must be 'inv_dist' or 'nearest'.")
 
     # Floating-point output can represent cells that remain unfilled as NaN
     source = _masked_raster_data(source_raster)

@@ -21,7 +21,6 @@
 from __future__ import annotations
 
 import copy
-import warnings
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, Union, cast, overload
 
@@ -29,11 +28,13 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import rasterio as rio
+import xarray as xr
 from packaging.version import Version
 from pyproj import CRS
 from shapely.geometry.base import BaseGeometry
 
 from geoutils import profiler
+from geoutils._config import config
 from geoutils._dispatch import (
     _check_match_bbox,
     get_geo_attr,
@@ -42,6 +43,7 @@ from geoutils._dispatch import (
 )
 from geoutils._misc import deprecate, import_optional
 from geoutils._typing import DTypeLike, NDArrayBool, NDArrayNum, Number
+from geoutils.exceptions import GeoUtilsDeprecationWarning, InvalidBoundsError, _warn
 from geoutils.interface.distance import _proximity_from_vector_or_raster
 from geoutils.interface.rasterization import _create_mask, _rasterize
 from geoutils.multiproc import MultiprocConfig
@@ -52,6 +54,7 @@ from geoutils.projtools import (
     _get_footprint_projected,
     _get_utm_ups_crs,
 )
+from geoutils.raster.io import _copy_preferred_chunks
 from geoutils.vector.geometric import _buffer_metric, _buffer_without_overlap
 from geoutils.vector.testing import _vector_allclose, _vector_equal
 from geoutils.vector.transformation import _clip, _crop, _reproject
@@ -107,21 +110,28 @@ class VectorBase(ABC):
 
         if not self._is_pd:
             return raster
-        if hasattr(raster, "rst"):
-            return raster
 
         from geoutils.raster.xr_accessor import DataArrayRasterAccessor, open_raster
 
-        if raster.name is not None and not raster.is_loaded:
-            return open_raster(raster.name, is_mask=raster.is_mask)
-        return DataArrayRasterAccessor.from_array(
-            data=raster.data,
-            transform=raster.transform,
-            crs=raster.crs,
-            nodata=raster.nodata,
-            area_or_point=raster.area_or_point,
-            tags=raster.tags,
-        )
+        # Preserve existing arrays and open file results without loading them
+        if hasattr(raster, "rst"):
+            result = raster
+        elif raster.name is not None and not raster.is_loaded:
+            return open_raster(raster.name, is_mask=raster.is_mask, filesystem=raster._filesystem)
+        else:
+            result = DataArrayRasterAccessor.from_array(
+                data=raster.data,
+                transform=raster.transform,
+                crs=raster.crs,
+                nodata=raster.nodata,
+                area_or_point=raster.area_or_point,
+                tags=raster.tags,
+            )
+
+        # Apply the configured representation to the new raster
+        if config["raster_return_type"] == "dataset" and isinstance(result, xr.DataArray):
+            return result.to_dataset(name=result.name or "raster")
+        return result
 
     def _cast_pointcloud_output(self, pointcloud: Any) -> Any:
         """Return an accessor-backed point cloud when this vector is accessor-backed."""
@@ -343,10 +353,9 @@ class VectorBase(ABC):
             if ref is not None:
                 raise TypeError("plot() received both 'ref' and deprecated 'ref_crs'; use only 'ref'.")
             deprecated_ref = kwargs.pop("ref_crs")
-            warnings.warn(
+            _warn(
                 "Argument 'ref_crs' is deprecated; use 'ref' instead.",
-                DeprecationWarning,
-                stacklevel=2,
+                GeoUtilsDeprecationWarning,
             )
             # Preserve the old behavior, which matched only the CRS and did not use reference bounds
             if deprecated_ref is not None:
@@ -492,14 +501,13 @@ class VectorBase(ABC):
             unexpected = next(iter(kwargs))
             raise TypeError(f"crop() got an unexpected keyword argument {unexpected!r}")
         if deprecated_clip is not _UNSET:
-            warnings.warn(
+            _warn(
                 "Argument 'clip' is deprecated; use crop() without it or call clip() separately.",
-                DeprecationWarning,
-                stacklevel=2,
+                GeoUtilsDeprecationWarning,
             )
 
         if crop_geom is not None:
-            warnings.warn(DeprecationWarning("Argument 'crop_geom' is deprecated, use 'bbox' instead."))
+            _warn("Argument 'crop_geom' is deprecated, use 'bbox' instead.", GeoUtilsDeprecationWarning)
             bbox = crop_geom
         if bbox is None:
             raise ValueError("Argument 'bbox' must be passed.")
@@ -756,7 +764,10 @@ class VectorBase(ABC):
         if has_geo_attr(output, "data_name"):
             return self._cast_pointcloud_output(output)
         if has_geo_attr(output, "transform") and has_geo_attr(output, "shape"):
-            return self._cast_raster_output(output)
+            result = self._cast_raster_output(output)
+            if mp_config is None:
+                _copy_preferred_chunks(ref, result)
+            return result
         return output
 
     # Keep the Rasterio-style name as an equivalent public alias
@@ -822,9 +833,9 @@ class VectorBase(ABC):
         """
 
         if "xres" in kwargs.keys() or "yres" in kwargs.keys():
-            warnings.warn(
+            _warn(
                 message="Argument 'xres' and 'yres' are deprecrated in favour of 'res'.",
-                category=DeprecationWarning,
+                category=GeoUtilsDeprecationWarning,
             )
         xres = kwargs.get("xres", None)
         yres = kwargs.get("yres", None)
@@ -834,7 +845,7 @@ class VectorBase(ABC):
             else:
                 res = xres
         if "raster" in kwargs.keys():
-            warnings.warn(message="Argument 'raster' is deprecrated in favour of 'ref'.", category=DeprecationWarning)
+            _warn(message="Argument 'raster' is deprecrated in favour of 'ref'.", category=GeoUtilsDeprecationWarning)
             ref = kwargs.get("raster", None)
 
         # Run the common implementation and cast its Raster output for accessors
@@ -859,11 +870,17 @@ class VectorBase(ABC):
             fractional_by=fractional_by,
             overlap_backend=overlap_backend,
         )
-        return self._cast_raster_output(raster)
+        result = self._cast_raster_output(raster)
+
+        # Copy spatial chunk hints only when the result has no output file layout
+        if mp_config is None:
+            _copy_preferred_chunks(ref, result)
+
+        return result
 
     @classmethod
     def from_bounds_projected(
-        cls, raster_or_vector: RasterType | VectorLike, out_crs: CRS | None = None, densify_points: int = 5000
+        cls, raster_or_vector: RasterType | VectorLike, out_crs: CRS | None = None, densify_points: int | None = None
     ) -> VectorBaseType | gpd.GeoDataFrame:
         """Create a vector polygon from projected bounds of a raster or vector.
 
@@ -871,6 +888,7 @@ class VectorBase(ABC):
         :param out_crs: In which CRS to compute the bounds
         :param densify_points: Maximum points to be added between image corners to account for nonlinear edges.
             Reduce if time computation is really critical (ms) or increase if extent is not accurate enough.
+            Defaults to 5000. Can be configured globally with geoutils.config["densify_points"].
         """
 
         if out_crs is None:
@@ -926,7 +944,7 @@ class VectorBase(ABC):
 
         if raster is None:
             if self.bbox is None:
-                raise ValueError("To automatically rasterize on the vector, bounds need to be defined.")
+                raise InvalidBoundsError("To automatically rasterize on the vector, bounds need to be defined.")
 
             left, bottom, right, top = self.bbox
             transform = rio.transform.from_bounds(left, bottom, right, top, size[0], size[1])
@@ -948,15 +966,29 @@ class VectorBase(ABC):
         new_ds = _buffer_metric(gdf=_as_geodataframe(self), buffer_size=buffer_size)
         return self._override_gdf_output(new_ds)
 
-    def get_bbox_projected(self, out_crs: CRS, densify_points: int = 5000) -> rio.coords.BoundingBox:
-        """Get the vector bounding box projected in a specified CRS."""
+    def get_bbox_projected(self, out_crs: CRS, densify_points: int | None = None) -> rio.coords.BoundingBox:
+        """
+        Get the vector bounding box projected in a specified CRS.
+
+        :param out_crs: Output CRS.
+        :param densify_points: Points added along each edge to account for curved edges in the output CRS.
+            Defaults to 5000. Can be configured globally with geoutils.config["densify_points"].
+        :returns: Bounding box containing the projected edges.
+        """
 
         return _get_bounds_projected(self.bbox, in_crs=self.crs, out_crs=out_crs, densify_points=densify_points)
 
     def get_footprint_projected(
-        self: VectorBaseType, out_crs: CRS, densify_points: int = 5000
+        self: VectorBaseType, out_crs: CRS, densify_points: int | None = None
     ) -> VectorBaseType | gpd.GeoDataFrame:
-        """Get vector footprint projected in a specified CRS."""
+        """
+        Get vector footprint projected in a specified CRS.
+
+        :param out_crs: Output CRS.
+        :param densify_points: Number of segments used for each footprint edge before projection.
+            Defaults to 5000. Can be configured globally with geoutils.config["densify_points"].
+        :returns: Vector or GeoDataFrame containing the projected footprint polygon.
+        """
 
         new_ds = _get_footprint_projected(
             bounds=self.bbox, in_crs=self.crs, out_crs=out_crs, densify_points=densify_points

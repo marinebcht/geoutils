@@ -78,7 +78,7 @@ class TestPointCloud:
         rng = np.random.default_rng(42)
         shape = (10, 12)
         rst_arr = np.linspace(0, 10, int(np.prod(shape))).reshape(*shape)
-        transform = rio.transform.from_origin(0, shape[0] - 1, 1, 1)
+        transform = rio.transform.from_origin(-0.5, shape[0] - 0.5, 1, 1)
         rst = Raster.from_array(rst_arr, transform=transform, crs=4326, nodata=100)
 
         # Generate random coordinates to interpolate, to create an irregular point cloud
@@ -192,6 +192,23 @@ class TestPointCloud:
         with pytest.raises(ValueError, match="Grid coordinates must be regular*"):
             grid_coords[0][0] += 1
             Raster.from_pointcloud_regular(pc, grid_coords=grid_coords)  # type: ignore
+
+    def test_grid__preferred_chunks(self) -> None:
+        """Checks that grid() copies spatial preferred chunks without copying reference value encoding."""
+
+        # Create points and a reference
+        x, y = np.meshgrid([0.5, 1.5], [0.5, 1.5])
+        points = gpd.GeoDataFrame({"z": np.arange(4)}, geometry=gpd.points_from_xy(x.ravel(), y.ravel()), crs=32610)
+        points.pc.set_data_name("z")
+        reference = Raster.from_array(np.zeros((2, 2)), (1, 0, 0, 0, -1, 2), 32610).to_xarray().squeeze()
+        reference.encoding["preferred_chunks"] = {"band": 1, "y": 1, "x": 2}
+
+        # Grid the points
+        result = points.pc.grid(ref=reference, resampling="nearest")
+
+        # Check values and preferred chunks
+        assert result.encoding == {"grid_mapping": "spatial_ref", "preferred_chunks": {"y": 1, "x": 2}}
+        np.testing.assert_array_equal(result.values, [[2, 3], [0, 1]])
 
     @pytest.mark.parametrize(
         ("resampling", "spread", "expected_invalid"),
@@ -359,17 +376,15 @@ class TestPointCloud:
             data_name="z",
         )
         grid_coords = (np.arange(3, dtype=float), np.arange(2, dtype=float))
-        source_error = gu.ErrorStructure([gu.ErrorComponent("measurement", 2)])
+        source_error = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 2)])
 
         # Request uncertainty with the mean method string and compare its raster with the usual gridding result
-        expected = points.grid(grid_coords=grid_coords, resampling="mean", dist_nodata_pixel=1.1)
-        nominal = points.grid(
-            grid_coords=grid_coords, resampling="mean", dist_nodata_pixel=1.1, error_structure=source_error
-        )
+        expected = points.grid(grid_coords=grid_coords, resampling="mean", radius=1.1)
+        nominal = points.grid(grid_coords=grid_coords, resampling="mean", radius=1.1, error_structure=source_error)
         summary = gu.uncertainty.propagate(
             points.grid,
             error_structure=source_error,
-            operation_kwargs={"grid_coords": grid_coords, "resampling": "mean", "dist_nodata_pixel": 1.1},
+            operation_kwargs={"grid_coords": grid_coords, "resampling": "mean", "radius": 1.1},
         )
         # The local weighted calculation and vectorized mean can differ by rounding in their summation order
         assert np.allclose(nominal.to_nanarray(), expected.to_nanarray(), equal_nan=True)
@@ -572,7 +587,7 @@ class TestGriddingOperators:
         reference = gu.Raster.from_array(np.zeros((1, 1)), rio.transform.from_origin(0, 1, 1, 1), crs=32631)
 
         # A two-pixel radius includes the finite point for the reducer; only interpolation masks the output
-        result = points.grid(ref=reference, resampling=operator, dist_nodata_pixel=2.0)
+        result = points.grid(ref=reference, resampling=operator, radius=2.0)
         value = result.to_nanarray()[0, 0]
         if interpolate:
             assert np.isnan(value)
@@ -616,16 +631,16 @@ class TestGriddingOperators:
         points = gu.PointCloud.from_xyz([0, 1, 10, 20], [0, 0, 0, 0], [1, 3, 7, 11], crs=32631)
         reference = gu.Raster.from_array(np.zeros((1, 1)), transform=rio.transform.from_origin(0, 1, 1, 1), crs=32631)
         reducer = Mean(neighborhood=neighborhood)
-        source_error = gu.ErrorStructure([gu.ErrorComponent("measurement", 2)])
+        source_error = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 2)])
 
         # The configured point limits select only the first two observations, despite the larger pixel radius
-        usual = points.grid(ref=reference, resampling=Mean(), dist_nodata_pixel=30, nodata_handling="ignore")
+        usual = points.grid(ref=reference, resampling=Mean(), radius=30, nodata_handling="ignore")
         limited = points.grid(ref=reference, resampling="mean", radius=30, max_points=2)
         overridden = points.grid(ref=reference, resampling=reducer, max_points=1)
         reduced = points.grid(
             ref=reference,
             resampling=reducer,
-            dist_nodata_pixel=30,
+            radius=30,
             nodata_handling="ignore",
             error_structure=source_error,
         )
@@ -635,7 +650,7 @@ class TestGriddingOperators:
             operation_kwargs={
                 "ref": reference,
                 "resampling": reducer,
-                "dist_nodata_pixel": 30,
+                "radius": 30,
                 "nodata_handling": "ignore",
             },
         )
@@ -667,11 +682,11 @@ class TestGriddingOperators:
         points = gu.PointCloud.from_xyz([0, 0], [0, 0], [2, 4], crs=32631)
         reference = gu.Raster.from_array(
             np.zeros((1, 1)),
-            transform=rio.transform.from_origin(0, 0, 1, 1),
+            transform=rio.transform.from_origin(-0.5, 0.5, 1, 1),
             crs=32631,
         )
         operator = InverseDistance(neighborhood=PointNeighbours(max_points=2, radius=0))
-        errors = gu.ErrorStructure([gu.ErrorComponent("measurement", 1)])
+        errors = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 1)])
 
         # Both zero-distance values receive half the weight, including in analytical variance
         nominal = points.grid(ref=reference, resampling=operator, nodata_handling="ignore", error_structure=errors)
@@ -690,7 +705,7 @@ class TestGriddingOperators:
         points = gu.PointCloud.from_xyz([0, 1, 10, 20], [0, 0, 0, 0], [1, 3, 7, 11], crs=32631)
         reference = gu.Raster.from_array(
             np.zeros((1, 1)),
-            transform=rio.transform.from_origin(0, 1, 1, 1),
+            transform=rio.transform.from_origin(-0.5, 1.5, 1, 1),
             crs=32631,
         )
 
@@ -698,13 +713,13 @@ class TestGriddingOperators:
         full_radius = points.grid(
             ref=reference,
             resampling=InverseDistance(),
-            dist_nodata_pixel=30,
+            radius=30,
             nodata_handling="ignore",
         )
         nearest_two = points.grid(
             ref=reference,
             resampling=InverseDistance(neighborhood=PointNeighbours(max_points=2)),
-            dist_nodata_pixel=30,
+            radius=30,
             nodata_handling="ignore",
         )
         limited = points.grid(ref=reference, resampling="idw", radius=30, max_points=2)
@@ -730,7 +745,7 @@ class TestGridOperatorNodata:
         grid_coords = (np.array([0.0, 1.0]), np.array([0.0, 1.0]))
 
         # All calculations find five from finite points; only the interpolators then mask the missing center
-        options: dict[str, Any] = {"grid_coords": grid_coords, "resampling": method, "dist_nodata_pixel": 2.0}
+        options: dict[str, Any] = {"grid_coords": grid_coords, "resampling": method, "radius": 2.0}
         ignored = points.grid(**options, nodata_handling="ignore").to_nanarray()
         default = points.grid(**options).to_nanarray()
         assert ignored[1, 0] == pytest.approx(5.0)
@@ -795,11 +810,11 @@ class TestKrigingPoints:
         points = gu.PointCloud.from_xyz(coordinates[:, 0], coordinates[:, 1], values, crs=32631)
         reference = gu.Raster.from_array(
             np.zeros((1, 1)),
-            transform=rio.transform.from_origin(0.8, 1.1, 1, 1),
+            transform=rio.transform.from_origin(target[0] - 0.5, target[1] + 0.5, 1, 1),
             crs=32631,
         )
         variogram = gu.Variogram.from_model("exponential", effective_range=4, partial_sill=2)
-        errors = gu.ErrorStructure([gu.ErrorComponent("measurement", 1)])
+        errors = gu.ErrorStructure([gu.ErrorComponent("uncorrelated", 1)])
 
         # Observation noise adds an identity matrix to the covariance used for the kriging fit
         local = LocalData(
@@ -897,7 +912,7 @@ class TestGridChunked:
         kwargs = {
             "grid_coords": self.grid_coords,
             "resampling": resampling,
-            "dist_nodata_pixel": 2,
+            "radius": 2,
         }
         expected = pointcloud.grid(**kwargs)
         accessor_output = point_accessor.pc.grid(**kwargs)
@@ -954,7 +969,7 @@ class TestGridChunked:
         # Match the requested grid coordinates to the source points so nearest neighbors have no ties
         reference = Raster.from_array(
             np.zeros((3, 3), dtype=np.uint8),
-            transform=rio.transform.from_origin(0, 2, 1, 1),
+            transform=rio.transform.from_origin(-0.5, 2.5, 1, 1),
             crs=self.points.crs,
         )
         raster_file = tmp_path / "reference.tif"
@@ -967,20 +982,22 @@ class TestGridChunked:
             else PointCloud(self.points, data_name="z")
         )
         raster = gu.open_raster(str(raster_file), chunks={"x": 2, "y": 2}) if raster_dask else reference
+        if raster_dask:
+            raster.encoding["preferred_chunks"] = {"band": 1, "y": 1, "x": 3}
         expected = PointCloud(self.points, data_name="z").grid(
             ref=reference,
             resampling="nearest",
-            dist_nodata_pixel=2,
+            radius=2,
         )
 
         # Either lazy input selects Dask output, while two in-memory inputs return an in-memory raster
         output = (
-            points.pc.grid(ref=raster, resampling="nearest", dist_nodata_pixel=2)
+            points.pc.grid(ref=raster, resampling="nearest", radius=2)
             if point_dask
             else points.grid(
                 ref=raster,
                 resampling="nearest",
-                dist_nodata_pixel=2,
+                radius=2,
             )
         )
         if point_dask or raster_dask:
@@ -1000,6 +1017,9 @@ class TestGridChunked:
             assert isinstance(raster.data, da.Array)
             assert not raster._in_memory
             assert output.data.chunks == raster.data.chunks
+            assert output.encoding["preferred_chunks"] == {
+                axis: raster.encoding["preferred_chunks"][axis] for axis in ("y", "x")
+            }
 
         # Grid coordinates coincide with source points; raster rows reverse the points' increasing Y order
         expected_values = self.points["z"].to_numpy().reshape(3, 3)[::-1]
@@ -1021,7 +1041,7 @@ class TestGridChunked:
         kwargs = {
             "grid_coords": self.grid_coords,
             "resampling": resampling,
-            "dist_nodata_pixel": 2,
+            "radius": 2,
             "engine": "numba",
         }
 
@@ -1061,7 +1081,7 @@ class TestGridChunked:
         kwargs = {
             "grid_coords": self.grid_coords,
             "resampling": resampling,
-            "dist_nodata_pixel": 1.1,
+            "radius": 1.1,
             "nodata_handling": nodata_handling,
         }
 
@@ -1097,7 +1117,7 @@ class TestGridChunked:
 
         # We define a grid destination that is beyond the 1-pixel radius of every source point
         reference = Raster.from_array(np.zeros((3, 4)), rio.transform.from_origin(100, 3, 1, 1), crs=32631)
-        options = {"ref": reference, "resampling": "nearest", "dist_nodata_pixel": 1}
+        options = {"ref": reference, "resampling": "nearest", "radius": 1}
         expected = PointCloud(points, data_name="z").grid(**options)
         result = source.pc.grid(**options, chunksizes=(2, 3))
 
@@ -1193,7 +1213,7 @@ class TestGriddingOperatorsChunked:
         point_file = tmp_path / "custom-reducer-points.gpkg"
         points.to_file(point_file)
         grid_coords = (np.arange(3, dtype=float), np.arange(2, dtype=float))
-        options = {"grid_coords": grid_coords, "resampling": Median(), "dist_nodata_pixel": 1.1}
+        options = {"grid_coords": grid_coords, "resampling": Median(), "radius": 1.1}
 
         # Evaluate one complete grid and two grids whose output cells are split independently
         expected = gu.PointCloud(points, data_name="value").grid(**options)

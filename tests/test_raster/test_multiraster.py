@@ -19,7 +19,6 @@ from geoutils import examples
 from geoutils._typing import NDArrayNum
 from geoutils.raster import RasterType
 from geoutils.raster.raster import _default_nodata
-from geoutils.raster.xr_accessor import DataArrayRasterAccessor
 
 
 class RealImageStack:
@@ -327,7 +326,7 @@ class TestMultiRaster:
         img1_d.rst.set_nodata(0)
         img2_d.rst.set_nodata(0)
 
-        def test_equal(stacked_img, stacked_img_dask):
+        def test_equal(stacked_img: gu.Raster, stacked_img_dask: xr.DataArray) -> None:
             assert stacked_img.count == stacked_img_dask.rst.count
             assert stacked_img.transform == stacked_img_dask.rst.transform
             assert stacked_img.crs == stacked_img_dask.rst.crs
@@ -361,7 +360,7 @@ class TestMultiRaster:
         stacked_img_dask = gu.raster.stack([img1_d.rst, img2_d.rst], use_ref_bounds=True, reference=1).compute()
         test_equal(stacked_img, stacked_img_dask)
 
-        # Lazyness continuity
+        # Laziness continuity
         inter_stack_d = gu.raster.stack([img1_d.rst, img2_d.rst], use_ref_bounds=True)  # not computed
         assert inter_stack_d._in_memory is False
         stacked_img_dask = gu.raster.stack([img2_d.rst, inter_stack_d.rst], use_ref_bounds=True)  # not computed
@@ -502,7 +501,7 @@ class TestMultiRaster:
         # - Test that with crop=False and ref_grid=0, rasters all have the same grid as the reference - #
         # For the landsat test case, a warning will be raised because nodata is None
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=UserWarning)
+            warnings.filterwarnings("ignore", message="For reprojection, nodata must be set", category=UserWarning)
             output_rst = gu.raster.load_multiple_rasters(raster_paths, crop=False, ref_grid=0)
 
         ref_rst = gu.Raster(raster_paths[0], load_data=False)
@@ -541,7 +540,7 @@ class TestMultiRaster:
         # - Should work with crop=False and ref_grid=0 - #
         # For the landsat test case, a warning will be raised because nodata is None
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=UserWarning)
+            warnings.filterwarnings("ignore", message="For reprojection, nodata must be set", category=UserWarning)
             output_rst = gu.raster.load_multiple_rasters(raster_paths, crop=False, ref_grid=0)
 
         ref_rst = gu.Raster(raster_paths[0], load_data=False)

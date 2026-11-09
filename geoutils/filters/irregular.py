@@ -5,9 +5,10 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
+#
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+# http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -29,6 +30,7 @@ import numpy as np
 from geoutils._dispatch import is_dask_array
 from geoutils._misc import import_optional
 from geoutils._typing import NDArrayNum
+from geoutils.exceptions import InvalidNodataError
 from geoutils.multiproc import MultiprocConfig
 from geoutils.operators.base import LocalData
 from geoutils.operators.methods import (
@@ -45,7 +47,7 @@ from geoutils.operators.reducer import (
     _can_reduce_arrays,
     _reduce_grouped_values,
 )
-from geoutils.pointcloud.loading import _concat_point_parts, _load_pointcloud_bounds, _load_pointcloud_rows
+from geoutils.pointcloud.io import _concat_point_parts, _load_pointcloud_bounds, _load_pointcloud_rows
 
 if TYPE_CHECKING:
     import geopandas as gpd
@@ -86,7 +88,7 @@ def _point_filter_nodata_handling(
     if nodata_propagation is None:
         return reducer.default_nodata_propagation
     if nodata_propagation not in ("ignore", "propagate"):
-        raise ValueError("Argument ``nodata_propagation`` must be 'ignore' or 'propagate'.")
+        raise InvalidNodataError("Argument ``nodata_propagation`` must be 'ignore' or 'propagate'.")
     return nodata_propagation
 
 
@@ -124,7 +126,7 @@ def _assign_filtered_point_values(
 
     output = dataframe.copy()
     if id_column is not None:
-        output.drop(columns=id_column, inplace=True)
+        output = output.drop(columns=id_column)
 
     # Write to the named data column, or rebuild the 3D geometry when the values are stored as elevation
     if data_name is not None:
@@ -611,7 +613,7 @@ def _stage_filtered_point_partition(
 
     from rasterio.coords import BoundingBox
 
-    from geoutils.pointcloud.writing import _stage_pointcloud_partition
+    from geoutils.pointcloud.io import _stage_pointcloud_partition
 
     # Read one group of target rows and the source points inside their expanded bounds
     assert neighborhood.radius is not None
@@ -662,8 +664,8 @@ def _multiproc_filter_pointcloud(
     """Filter groups of point rows in worker processes, then write them to one output file."""
 
     from geoutils.multiproc.cluster import _map_bounded
+    from geoutils.pointcloud.io import _resolve_pointcloud_output, _write_pointcloud_partitions
     from geoutils.pointcloud.las import _point_partition_size
-    from geoutils.pointcloud.writing import _resolve_pointcloud_output, _write_pointcloud_partitions
 
     if source_pointcloud._is_dask:
         raise ValueError(

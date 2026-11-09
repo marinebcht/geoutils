@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -23,6 +24,13 @@ from geoutils.multiproc import MultiprocConfig
 from geoutils.multiproc.cluster import MpCluster
 from geoutils.sampling.pairsampling import _RasterPairSource
 from geoutils.stats.variography import VariogramModel
+from tests.dask_helpers import run_with_dask_client
+
+
+def stretched_variogram(distance: Any, effective_range: float, partial_sill: float, exponent: float) -> Any:
+    """Calculate a stable semivariance whose range contains about 95% of the partial sill."""
+
+    return partial_sill * (1 - np.exp(-3 * (np.asarray(distance) / effective_range) ** exponent))
 
 
 @pytest.fixture(autouse=True)
@@ -64,11 +72,13 @@ class TestVariogramStorage:
             fitted_semivariance=np.array([0.25, 0.45]),
             model=VariogramModel("gaussian", effective_range=4, partial_sill=0.8, nugget=0.1),
             estimator="matheron",
+            attrs={"crs": "EPSG:32633", "distance_units": "m"},
         )
 
         # Convert through JSON and check the restored model and optional error values
         restored = gu.Variogram.from_dict(json.loads(json.dumps(result.to_dict())))
         assert restored.model == result.model
+        assert restored.attrs == result.attrs
         assert restored.semivariance_error is not None and result.semivariance_error is not None
         assert np.array_equal(restored.semivariance_error, result.semivariance_error)
         # Check that Xarray contains every per-distance value
@@ -135,6 +145,7 @@ class TestVariogramStorage:
             {"value": (("pair", "endpoint"), values), "distance": ("pair", np.linspace(1, 20, 20))},
             coords={"pair": np.arange(20), "endpoint": ["first", "second"]},
         )
+        pairs["distance"].attrs["units"] = "km"
 
         # Reduce the pairs into four log-spaced distance bins
         result = gu.Variogram.from_pairs(pairs, estimator="matheron", bins="log", n_lags=4)
@@ -144,6 +155,7 @@ class TestVariogramStorage:
         assert np.sum(result.counts) == 20
         assert result.backend_object is None
         assert result.semivariance == pytest.approx(np.full(4, 2.0))
+        assert result.attrs["distance_units"] == "km"
 
     def test_from_pairs_uses_sampled_distance_limits_for_stable_bins(self) -> None:
         """Checks that from_pairs() uses requested distance limits as repeatable bin edges."""
@@ -220,63 +232,128 @@ class TestVariogramStorage:
 
 
 class TestVariogramPlot:
-    """Test module for pair-count panels, lag scales, and default empirical and fitted variogram styles."""
+    """Test module for count panels, lag scales, and empirical and fitted semivariance or correlation plots."""
 
-    def test_plot__count_histogram_log_scale_and_neutral_styles(self) -> None:
-        """Checks that plot() uses plain log ticks and aligns counts above neutral variogram layers."""
+    @pytest.fixture
+    def fitted_variogram(self) -> gu.Variogram:
+        """Create a fitted variogram with unequal bins, sampling errors and a nugget."""
 
-        # Create three unequal distance bins with a fitted model and sampling errors
-        matplotlib = pytest.importorskip("matplotlib")
-        pyplot = pytest.importorskip("matplotlib.pyplot")
         pytest.importorskip("skgstat")
-        variogram = gu.Variogram(
+        model = VariogramModel(
+            "sum",
+            components=(
+                VariogramModel("gaussian", effective_range=2, partial_sill=0.4),
+                VariogramModel("spherical", effective_range=5, partial_sill=0.8),
+            ),
+            nugget=0.3,
+        )
+        return gu.Variogram(
             lags=np.array([0.5, 2.0, 4.5]),
             semivariance=np.array([0.2, 0.7, 1.1]),
             counts=np.array([8, 15, 6]),
             semivariance_error=np.array([0.03, 0.05, 0.08]),
             bin_lower_edges=np.array([0.0, 1.0, 3.0]),
             bin_edges=np.array([1.0, 3.0, 6.0]),
-            model=VariogramModel("spherical", effective_range=5.0, partial_sill=1.2),
+            model=model,
+            estimator="matheron",
         )
 
-        # Plot into an existing axes so callers keep the main variogram axes for later customization
-        figure, input_axis = pyplot.subplots(figsize=(6, 4))
-        output_axis = variogram.plot(ax=input_axis)
+    def test_plot__counts_and_log_scale(self, fitted_variogram: gu.Variogram) -> None:
+        """Checks that plot() aligns pair counts with positive logarithmic lag bins on supplied axes."""
+
+        plt = pytest.importorskip("matplotlib.pyplot")
+        figure, input_axis = plt.subplots()
+
+        axis = fitted_variogram.plot(ax=input_axis, title="Custom title")
+
+        assert axis is input_axis and axis.get_xscale() == "log"
+        count_axis = next(item for item in figure.axes if item is not axis)
+        # Infer a positive first edge around the 0.5 lag for the logarithmic axis
+        np.testing.assert_allclose(
+            [[bar.get_x(), bar.get_width(), bar.get_height()] for bar in count_axis.patches],
+            [[0.25, 0.75, 8.0], [1.0, 2.0, 15.0], [3.0, 3.0, 6.0]],
+        )
+        np.testing.assert_allclose(count_axis.get_xlim(), axis.get_xlim())
+        assert count_axis.get_title() == "Custom title"
+        lower, upper = axis.get_xlim()
+        ticks = axis.get_xticks()
+        np.testing.assert_allclose(ticks[(ticks >= lower) & (ticks <= upper)], [0.5, 1, 2, 5])
+        assert not any("e" in label.get_text().lower() or "^" in label.get_text() for label in axis.get_xticklabels())
+        plt.close(figure)
+
+    def test_plot__wide_log_scale(self) -> None:
+        """Checks that plot() labels powers of ten without overlapping across a wide distance range."""
+
+        plt = pytest.importorskip("matplotlib.pyplot")
+        variogram = gu.Variogram(
+            lags=np.array([1, 10, 100, 1000, 10000]),
+            semivariance=np.array([0.1, 0.3, 0.6, 0.9, 1.0]),
+            counts=np.ones(5, dtype=int),
+        )
+        figure, axis = plt.subplots(figsize=(5, 4))
+        axis.set_xlim(1, 10000)
+
+        variogram.plot(ax=axis, show_counts=False)
         figure.canvas.draw()
 
-        # Check the returned axes, plain logarithmic lag labels, and aligned bars with their original bin widths
-        assert output_axis is input_axis
-        assert len(figure.axes) == 2
-        assert output_axis.get_xscale() == "log"
-        visible_tick_labels = [label.get_text() for label in output_axis.get_xticklabels() if label.get_visible()]
-        assert visible_tick_labels
-        assert not any("e" in label.lower() or "^" in label or "×" in label for label in visible_tick_labels)
-        count_axis = next(axis for axis in figure.axes if axis is not output_axis)
-        np.testing.assert_allclose([patch.get_x() for patch in count_axis.patches], [0.25, 1, 3])
-        np.testing.assert_allclose([patch.get_width() for patch in count_axis.patches], [0.75, 2, 3])
-        np.testing.assert_allclose([patch.get_height() for patch in count_axis.patches], variogram.counts)
-        assert count_axis.get_ylabel() == "Pair count"
-        assert count_axis.get_xscale() == output_axis.get_xscale()
-        np.testing.assert_allclose(count_axis.get_xlim(), output_axis.get_xlim())
-        assert count_axis.get_shared_x_axes().joined(count_axis, output_axis)
-        assert count_axis.get_position().x0 == pytest.approx(output_axis.get_position().x0)
-        assert count_axis.get_position().x1 == pytest.approx(output_axis.get_position().x1)
-        count_ticks = [*count_axis.xaxis.get_major_ticks(), *count_axis.xaxis.get_minor_ticks()]
-        assert not any(tick.tick1line.get_visible() for tick in count_ticks)
+        ticks = axis.get_xticks()
+        np.testing.assert_allclose(ticks[(ticks >= 1) & (ticks <= 10000)], [1, 10, 100, 1000, 10000])
+        labels = [label for value, label in zip(ticks, axis.get_xticklabels()) if 1 <= value <= 10000]
+        bounds = [label.get_window_extent() for label in labels]
+        assert all(left.x1 < right.x0 for left, right in zip(bounds, bounds[1:]))
+        plt.close(figure)
 
-        # Check that both labelled variogram layers use distinct grayscale colors
-        empirical_container = next(
-            container for container in output_axis.containers if container.get_label() == "Empirical"
+    @pytest.mark.parametrize("kind", ["semivariance", "correlation"])
+    def test_plot__model_values(
+        self, fitted_variogram: gu.Variogram, kind: Literal["semivariance", "correlation"]
+    ) -> None:
+        """Checks that semivariance and correlation plots scale model values and sampling errors by the sill."""
+
+        plt = pytest.importorskip("matplotlib.pyplot")
+
+        axis = fitted_variogram.plot(kind=kind, show_counts=False)
+
+        empirical = axis.containers[0]
+        fitted = next(line for line in axis.lines if line.get_label() == "Model (gaussian + spherical)")
+        assert empirical.get_label() == "Empirical (Matheron)"
+        values, errors = fitted_variogram.semivariance, fitted_variogram.semivariance_error
+        expected_model = fitted_variogram.variogram(fitted.get_xdata())
+        assert errors is not None
+        # Correlation includes the nugget in its normalization
+        if kind == "correlation":
+            values, errors = 1 - values / 1.5, errors / 1.5
+            expected_model = 1 - expected_model / 1.5
+        np.testing.assert_allclose(empirical.lines[0].get_ydata(), values)
+        segments = np.asarray(empirical.lines[2][0].get_segments())
+        np.testing.assert_allclose(segments[:, 1, 1] - segments[:, 0, 1], 2 * errors)
+        # Allow one rounding step near zero correlation
+        np.testing.assert_allclose(fitted.get_ydata(), expected_model, atol=float(np.finfo(float).eps))
+        assert axis.get_ylabel() == ("Correlation" if kind == "correlation" else "Semivariance")
+        plt.close(axis.figure)
+
+    @pytest.mark.parametrize(
+        "attrs,unit",
+        [
+            ({"crs": "EPSG:32633"}, "m"),
+            ({"crs": "EPSG:2263"}, "US survey ft"),
+            ({"crs": "EPSG:4326"}, "°"),
+            ({"crs": "EPSG:32633", "distance_units": "km"}, "km"),
+            ({}, "coordinate units"),
+            ({"crs": "unknown"}, "coordinate units"),
+        ],
+    )
+    def test_plot__distance_units(self, attrs: dict[str, str], unit: str) -> None:
+        """Checks that plot() labels spatial lag with explicit units or units inferred from the sampling CRS."""
+
+        pyplot = pytest.importorskip("matplotlib.pyplot")
+        result = gu.Variogram(
+            lags=np.array([1.0, 2.0]), semivariance=np.array([0.2, 0.5]), counts=np.array([10, 8]), attrs=attrs
         )
-        model_line = next(line for line in output_axis.lines if line.get_label() == "Model fit")
-        colors = []
-        for line in (empirical_container.lines[0], model_line):
-            color = matplotlib.colors.to_rgb(line.get_color())
-            assert color[0] == pytest.approx(color[1])
-            assert color[1] == pytest.approx(color[2])
-            colors.append(color)
-        assert colors[0] != colors[1]
-        pyplot.close(figure)
+
+        axis = result.plot(show_counts=False)
+
+        assert axis.get_xlabel() == f"Spatial lag ({unit})"
+        pyplot.close(axis.figure)
 
 
 class TestVariogramEstimation:
@@ -311,6 +388,53 @@ class TestVariogramEstimation:
         np.testing.assert_array_equal(result.counts, expected.counts)
         np.testing.assert_array_equal(result.lags, expected.lags)
         np.testing.assert_array_equal(result.semivariance, expected.semivariance)
+
+    @pytest.mark.parametrize("object_type", ["raster", "dataarray"])
+    @pytest.mark.parametrize(
+        "shape,resolution,maximum",
+        [
+            ((12, 20), (2, 5), np.sqrt(1300)),
+            ((1, 8), (3, 4), np.sqrt(148)),
+            ((2, 2), (1, 1), np.sqrt(2)),
+        ],
+    )
+    def test_variogram__default_maximum_lag(
+        self, object_type: str, shape: tuple[int, int], resolution: tuple[int, int], maximum: float
+    ) -> None:
+        """Checks that variogram() samples and bins distances up to half the raster diagonal."""
+
+        # Use rectangular pixels and small grids to check the physical extent
+        values = np.arange(np.prod(shape), dtype=float).reshape(shape)
+        transform = from_origin(0, shape[0] * resolution[1], *resolution)
+        constructor = gu.Raster.from_array if object_type == "raster" else gu.raster.from_array
+        source = constructor(values, transform, 32633)
+        interface = source if object_type == "raster" else source.rst
+        options = {"n_pairs": 4, "n_lags": 3, "random_state": 42}
+
+        result = interface.variogram(**options)
+        expected = interface.variogram(max_lag=maximum, **options)
+
+        assert result.attrs["max_distance"] == pytest.approx(maximum)
+        assert result.bin_edges is not None
+        assert result.bin_edges[-1] == pytest.approx(maximum)
+        np.testing.assert_array_equal(result.counts, expected.counts)
+        np.testing.assert_array_equal(result.lags, expected.lags)
+        np.testing.assert_array_equal(result.semivariance, expected.semivariance)
+
+    @pytest.mark.parametrize("limit_name", ["max_lag", "max_distance"])
+    def test_variogram__supplied_maximum_lag(self, limit_name: str) -> None:
+        """Checks that variogram() uses a supplied maximum lag beyond half the raster diagonal."""
+
+        values = np.arange(400, dtype=float).reshape(20, 20)
+        source = gu.Raster.from_array(values, from_origin(0, 20, 1, 1), 32633)
+
+        options: dict[str, Any] = {limit_name: 25}
+        result = source.variogram(n_pairs=40, n_lags=4, random_state=42, **options)
+
+        assert result.attrs["max_distance"] == 25
+        assert result.bin_edges is not None
+        assert result.bin_edges[-1] == 25
+        assert result.lags[-1] > np.sqrt(200)
 
     @pytest.mark.parametrize("read_strategy", ["native", "packed_validity"])
     def test_variogram__raster_default_cache(self, read_strategy: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -451,6 +575,162 @@ class TestVariogramEstimation:
         # Check the standard component names stored in order
         assert fitted.model is not None
         assert [component.model_name for component in fitted.model.components] == ["gaussian", "spherical"]
+
+    @pytest.mark.parametrize("min_count", [1, 100, 150])
+    def test_fit__minimum_pair_count(self, min_count: int) -> None:
+        """Checks that fit() excludes bins below min_count and preserves the empirical arrays and threshold."""
+
+        pytest.importorskip("skgstat")
+        model = VariogramModel("gaussian", effective_range=8, partial_sill=2)
+        lags = np.array([0.5, 1, 2, 3, 4, 6, 8, 10], dtype=float)
+        values = model.variogram(lags).copy()
+        counts = np.array([0, 99, 100, 150, 200, 250, 99, 300])
+        # Large errors in sparse bins must not affect the filtered fit
+        values[[0, 1, 6]] = 1000
+        errors = np.linspace(0.01, 0.08, len(lags))
+        empirical = gu.Variogram(lags=lags, semivariance=values, counts=counts, semivariance_error=errors)
+        valid = counts >= min_count
+        reference = gu.Variogram(
+            lags=lags[valid], semivariance=values[valid], counts=counts[valid], semivariance_error=errors[valid]
+        )
+
+        fitted = empirical.fit("gaussian", min_count=min_count)
+        expected = reference.fit("gaussian", min_count=min_count)
+
+        np.testing.assert_array_equal(fitted.lags, lags)
+        np.testing.assert_array_equal(fitted.semivariance, values)
+        np.testing.assert_array_equal(fitted.counts, counts)
+        assert fitted.semivariance_error is not None
+        np.testing.assert_array_equal(fitted.semivariance_error, errors)
+        np.testing.assert_array_equal(fitted.fit_result["coefficients"], expected.fit_result["coefficients"])
+        if min_count >= 100:
+            np.testing.assert_allclose(fitted.fit_result["coefficients"], [8, 2], rtol=1e-7)
+        restored = gu.Variogram.from_dict(json.loads(json.dumps(fitted.to_dict())))
+        assert restored.fit_result["min_count"] == min_count
+        assert empirical.model is None
+
+    @pytest.mark.parametrize("effective_range,expected_range", [(15, 15), (30, 20)])
+    @pytest.mark.parametrize("tail", ["none", "sparse", "missing"])
+    def test_fit__default_range_bound(
+        self, effective_range: float, expected_range: float, tail: Literal["none", "sparse", "missing"]
+    ) -> None:
+        """Checks that fit() limits effective ranges to twice the largest lag used for fitting."""
+
+        pytest.importorskip("skgstat")
+
+        # Create exact values with a range beyond the distances used for fitting
+        lags = np.linspace(1, 10, 20)
+        if tail != "none":
+            lags = np.r_[lags, 40]
+        model = VariogramModel("gaussian", effective_range=effective_range, partial_sill=2)
+        values = model.variogram(lags).copy()
+        counts = np.full(lags.size, 200)
+
+        # Sparse or missing tail bins must not extend the range bound
+        if tail == "sparse":
+            counts[-1] = 99
+        elif tail == "missing":
+            values[-1] = np.nan
+        empirical = gu.Variogram(lags=lags, semivariance=values, counts=counts)
+
+        fitted = empirical.fit("gaussian", min_count=100)
+
+        # A 15-unit range is recovered, while a 30-unit range reaches the 20-unit bound
+        assert fitted.model is not None
+        assert fitted.model.effective_range == pytest.approx(expected_range, rel=1e-6)
+        if effective_range == expected_range:
+            assert fitted.model.partial_sill == pytest.approx(2, rel=1e-6)
+
+    @pytest.mark.parametrize("p0", [None, [7, 1]])
+    def test_fit__bounded_initial_values(self, p0: list[float] | None) -> None:
+        """Checks that automatic and supplied initial values fit within explicit parameter bounds."""
+
+        pytest.importorskip("skgstat")
+        lags = np.linspace(1, 20, 20)
+        model = VariogramModel("gaussian", effective_range=8, partial_sill=2)
+        empirical = gu.Variogram(lags=lags, semivariance=model.variogram(lags), counts=np.full(lags.size, 200))
+
+        # The largest lag lies outside the allowed range, so an automatic start needs adjustment
+        fitted = empirical.fit("gaussian", bounds=[(4, 10), (0.5, 3)], p0=p0)
+
+        np.testing.assert_allclose(fitted.fit_result["coefficients"], [8, 2], rtol=1e-6)
+
+    @pytest.mark.parametrize("use_nugget", [False, True])
+    def test_fit__custom_variogram(self, use_nugget: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Checks that custom variograms recover every fitted parameter without importing SciKit-GStat."""
+
+        # Exact values give an independent reference for all fitted parameters
+        lags = np.linspace(0.5, 20, 40)
+        nugget = 0.2 if use_nugget else 0
+        values = stretched_variogram(lags, 8, 2, 1.3) + nugget
+        empirical = gu.Variogram(lags=lags, semivariance=values, counts=np.full(len(lags), 200))
+        initial = [6, 1, 1] + ([0.1] if use_nugget else [])
+        bounds = [(0.1, 20), (0, 10), (0.2, 2)] + ([(0, 1)] if use_nugget else [])
+
+        def fail_import(*args: Any, **kwargs: Any) -> Any:
+            """Fail if fitting or evaluating a custom model imports an optional backend."""
+
+            pytest.fail("Custom variogram functions do not require an optional backend")
+
+        monkeypatch.setattr("geoutils.stats.variography.import_optional", fail_import)
+        fitted = empirical.fit(stretched_variogram, p0=initial, bounds=bounds, use_nugget=use_nugget, min_count=100)
+
+        assert fitted.model is not None
+        assert fitted.model.function is stretched_variogram
+        expected = [8, 2, 1.3] + ([nugget] if use_nugget else [])
+        np.testing.assert_allclose(fitted.fit_result["coefficients"], expected, rtol=1e-6)
+        np.testing.assert_allclose(fitted.variogram(lags), values, rtol=1e-7)
+        assert fitted.variogram(0) == 0
+        assert fitted.covariance(0) == pytest.approx(2 + nugget)
+        restored = pickle.loads(pickle.dumps(fitted))
+        np.testing.assert_array_equal(restored.variogram(lags), fitted.variogram(lags))
+
+    def test_fit__custom_and_named_variograms(self) -> None:
+        """Checks that custom and named variograms can be fitted together as independent components."""
+
+        pytest.importorskip("skgstat")
+        lags = np.linspace(0.5, 30, 60)
+        named = VariogramModel("spherical", effective_range=20, partial_sill=0.5)
+        values = stretched_variogram(lags, 8, 2, 1.3) + named.variogram(lags)
+        empirical = gu.Variogram(lags=lags, semivariance=values, counts=np.full(len(lags), 200))
+
+        fitted = empirical.fit(
+            [stretched_variogram, "spherical"],
+            p0=[7, 1.8, 1.2, 19, 0.6],
+            bounds=[(1, 30), (0, 10), (0.2, 2), (1, 30), (0, 10)],
+        )
+
+        assert fitted.model is not None
+        assert fitted.model.components[0].function is stretched_variogram
+        assert fitted.model.components[1].model_name == "spherical"
+        np.testing.assert_allclose(fitted.variogram(lags), values, rtol=1e-6)
+
+    @pytest.mark.parametrize("distance_scale", [0.001, 1, 1000])
+    def test_fit__separated_correlation_ranges(self, distance_scale: float) -> None:
+        """Checks that default fitting recovers short and long correlation ranges in different distance units."""
+
+        pytest.importorskip("skgstat")
+
+        # Exact values identify a 100 m Gaussian component and a 14 km stable component
+        lags = np.geomspace(10, 30000, 60) * distance_scale
+        model = VariogramModel.sum(
+            [
+                VariogramModel("gaussian", effective_range=100 * distance_scale, partial_sill=0.2),
+                VariogramModel("stable", effective_range=14000 * distance_scale, partial_sill=1.2, shape=0.7),
+            ]
+        )
+        values = model.variogram(lags)
+        empirical = gu.Variogram(lags=lags, semivariance=values, counts=np.full(lags.size, 200))
+
+        fitted = empirical.fit(["gaussian", "stable"])
+
+        # Both scales must be recovered instead of assigning both components to the long range
+        assert fitted.model is not None
+        ranges = np.array([component.effective_range for component in fitted.model.components], dtype=float)
+        np.testing.assert_allclose(ranges, np.array([100, 14000]) * distance_scale, rtol=1e-5)
+        np.testing.assert_allclose(fitted.variogram(lags), values, rtol=1e-6)
+        assert fitted.model.components[1].shape == pytest.approx(0.7, rel=1e-5)
+        assert empirical.model is None
 
     def test_pointcloud_variogram_and_advanced_pairs_share_api(self) -> None:
         """Checks that PointCloud exposes both pair samples and their reduced variogram values."""
@@ -674,6 +954,8 @@ class TestVariogramReduction:
     def test_from_pairs__approximate_estimators(self, estimator: str, percentile: float | None) -> None:
         """Checks that t-digest estimators approximate exact results."""
 
+        pytest.importorskip("skgstat")
+
         # Create lognormal values and an exact reference
         pytest.importorskip("crick")
         pytest.importorskip("flox")
@@ -726,6 +1008,62 @@ class TestVariogramConversion:
         assert result.variogram(0) == 0
         assert result.correlation(0) == 1
         assert result.correlation(np.zeros((2, 3))).shape == (2, 3)
+
+    @pytest.mark.parametrize(
+        "model_name,parameters",
+        [
+            ("spherical", {}),
+            ("cubic", {}),
+            ("exponential", {}),
+            ("gaussian", {}),
+            ("stable", {"shape": 0.5}),
+            ("stable", {"shape": 1.5}),
+            ("matern", {"smoothness": 0.5}),
+            ("matern", {"smoothness": 1.5}),
+            ("matern", {"smoothness": 2.5}),
+        ],
+    )
+    @pytest.mark.parametrize("distance_shape", [(), (8,), (2, 4), (2, 2, 2), (0,)])
+    def test_variogram__vectorized_match_skgstat(
+        self,
+        model_name: str,
+        parameters: dict[str, float],
+        distance_shape: tuple[int, ...],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Checks that vectorized model evaluations match SciKit-GStat."""
+
+        skgstat = pytest.importorskip("skgstat")
+
+        # We test several distances: zero, small lags and both sides of the effective range
+        distances = np.array([0.0, 1e-8, 0.5, 6 - 1e-8, 6, 6 + 1e-8, 12, 60])
+        if not distance_shape:
+            distance = np.asarray(0.5)
+        elif distance_shape == (0,):
+            distance = np.empty(0)
+        else:
+            distance = distances.reshape(distance_shape)
+        model = gu.Variogram.from_model(
+            model_name,
+            effective_range=6,
+            partial_sill=2,
+            nugget=0.3,
+            shape=parameters.get("shape"),
+            smoothness=parameters.get("smoothness"),
+        )
+
+        # SciKit-GStat as a reference
+        arguments = [6, 2, *parameters.values()]
+        expected = getattr(skgstat.models, model_name)(np.atleast_1d(distance).ravel(), *arguments)
+        expected = expected.reshape(distance.shape) + np.where(distance > 0, 0.3, 0.0)
+        monkeypatch.setitem(sys.modules, "skgstat", None)
+
+        # Check equality with small rounding
+        actual = model.variogram(distance)
+        assert np.shape(actual) == distance.shape
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(model.covariance(distance), 2.3 - expected, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(model.correlation(distance), (2.3 - expected) / 2.3, rtol=1e-12, atol=1e-14)
 
     @pytest.mark.parametrize("model_name,smoothness", [("gaussian", None), ("exponential", None), ("matern", 1.5)])
     def test_to_gpytorch__covar(self, model_name: str, smoothness: float | None) -> None:
@@ -790,7 +1128,7 @@ class TestVariogramConversion:
 
         # We check component exists and the right data is plotted
         axes = result.plot()
-        assert axes.get_xlabel() == "Lag distance"
+        assert axes.get_xlabel() == "Spatial lag (coordinate units)"
         assert axes.get_ylabel() == "Semivariance"
         assert len(axes.lines) >= 2
 
@@ -922,6 +1260,33 @@ class TestVariogramConversion:
 
 class TestVariogramReductionChunked:
     """Test module for chunked variogram reduction."""
+
+    def test_variogram__default_maximum_lag(self) -> None:
+        """Checks that lazy raster variograms use the same default maximum lag and values as eager rasters."""
+
+        dask = pytest.importorskip("dask")
+        da = pytest.importorskip("dask.array")
+
+        # Shorter final chunks check that the lag limit uses the full grid dimensions
+        values = np.arange(143, dtype=float).reshape(11, 13)
+        source = gu.raster.from_array(da.from_array(values, chunks=(4, 5)), from_origin(0, 11, 2, 3), 32633)
+        eager = source.compute()
+        assert not source.rst.is_loaded
+        assert eager.rst.is_loaded
+
+        # Select the same pairs across chunk layouts
+        options = {"n_pairs": 60, "n_lags": 6, "random_state": 42, "strategy": "independent"}
+        with dask.config.set(scheduler="synchronous"):
+            result = source.rst.variogram(**options)
+        expected = eager.rst.variogram(**options)
+
+        assert not source.rst.is_loaded
+        assert is_dask_array(source.data)
+        assert isinstance(result.semivariance, np.ndarray)
+        assert result.attrs["max_distance"] == expected.attrs["max_distance"]
+        np.testing.assert_array_equal(result.counts, expected.counts)
+        np.testing.assert_array_equal(result.lags, expected.lags)
+        np.testing.assert_array_equal(result.semivariance, expected.semivariance)
 
     @pytest.mark.parametrize(
         "backend,execution", [("geoutils", "dask"), ("flox", "dask"), ("geoutils", "mp"), ("geoutils", "lazy_mp")]
@@ -1244,7 +1609,6 @@ class TestVariogramReductionChunked:
         pytest.importorskip("flox")
         da = pytest.importorskip("dask.array")
         pytest.importorskip("distributed")
-        from distributed import Client, LocalCluster
 
         distances = np.tile([1.0, 3.0, 5.0], 17)
         differences = distances.copy()
@@ -1257,15 +1621,21 @@ class TestVariogramReductionChunked:
         )
         eager = gu.Variogram.from_pairs(pairs, estimator="dowd", bins=[1, 2, 4, 6, 8])
         lazy = pairs.chunk({"pair": 7, "endpoint": 1})
-        with LocalCluster(n_workers=2, threads_per_worker=1, processes=True, dashboard_address=None) as cluster:
-            with Client(cluster):
-                result = gu.Variogram.from_pairs(
-                    lazy,
-                    estimator="dowd",
-                    bins=[1, 2, 4, 6, 8],
-                    reduction_backend=backend,
-                    method="map-reduce",
-                )
+
+        def calculate(client: Any) -> gu.Variogram:
+            """Estimate the variogram while the distributed client is active."""
+
+            return gu.Variogram.from_pairs(
+                lazy,
+                estimator="dowd",
+                bins=[1, 2, 4, 6, 8],
+                reduction_backend=backend,
+                method="map-reduce",
+            )
+
+        result = run_with_dask_client(
+            calculate, n_workers=2, threads_per_worker=1, processes=True, dashboard_address=None
+        )
 
         # Check equality and loading
         assert isinstance(lazy.value.data, da.Array)
@@ -1408,6 +1778,62 @@ class TestVariogramReductionChunked:
 
 class TestVariogramErrors:
     """Test module for errors/warnings raised by variogram estimation and conversion."""
+
+    def test_to_dict__error_custom_variogram(self) -> None:
+        """Checks an error is raised when JSON export cannot preserve a custom variogram function."""
+
+        model = VariogramModel(
+            "stretched_variogram", effective_range=8, partial_sill=2, function=stretched_variogram, parameters=(1.3,)
+        )
+
+        with pytest.raises(ValueError, match="pickle instead of JSON"):
+            model.to_dict()
+
+    @pytest.mark.parametrize("min_count", [0, -1, 1.5, True, "100"])
+    def test_fit__error_invalid_min_count(self, min_count: Any) -> None:
+        """Checks an error is raised for a minimum pair count that is not a positive integer."""
+
+        empirical = gu.Variogram(lags=np.arange(3.0), semivariance=np.arange(3.0), counts=np.full(3, 100))
+
+        with pytest.raises(ValueError, match="min_count must be a positive integer"):
+            empirical.fit(min_count=min_count)
+
+    def test_fit__error_insufficient_pairs(self) -> None:
+        """Checks an error is raised when fewer than two finite bins meet the minimum pair count."""
+
+        pytest.importorskip("skgstat")
+        empirical = gu.Variogram(lags=np.arange(3.0), semivariance=np.arange(3.0), counts=np.array([99, 100, 99]))
+
+        with pytest.raises(ValueError, match="At least two finite empirical lag classes with at least 100 pairs"):
+            empirical.fit(min_count=100)
+
+    def test_fit__error_no_converged_start(self) -> None:
+        """Checks an error is raised when no automatic start converges within the evaluation limit."""
+
+        pytest.importorskip("skgstat")
+        lags = np.geomspace(1, 100, 20)
+        model = VariogramModel("gaussian", effective_range=20, partial_sill=2)
+        empirical = gu.Variogram(lags=lags, semivariance=model.variogram(lags), counts=np.full(lags.size, 200))
+
+        with pytest.raises(RuntimeError, match="maximum number of function evaluations"):
+            empirical.fit(["gaussian", "stable"], maxfev=1)
+
+    @pytest.mark.parametrize(
+        "kind,model,message",
+        [
+            ("unknown", None, "Argument 'kind'"),
+            ("correlation", None, "positive sill"),
+            ("correlation", VariogramModel("spherical", effective_range=1, partial_sill=0), "positive sill"),
+        ],
+    )
+    def test_plot__error_invalid_correlation(self, kind: Any, model: VariogramModel | None, message: str) -> None:
+        """Checks an error is raised for an unknown plot kind or correlation without a positive fitted sill."""
+
+        pytest.importorskip("matplotlib")
+        variogram = gu.Variogram(lags=np.array([1.0]), semivariance=np.array([0.5]), counts=np.array([10]), model=model)
+
+        with pytest.raises(ValueError, match=message):
+            variogram.plot(kind=kind)
 
     @pytest.mark.parametrize(
         "options,error_type,message",

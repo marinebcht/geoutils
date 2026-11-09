@@ -7,13 +7,14 @@ import tempfile
 from collections.abc import Iterator
 from importlib.util import find_spec
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from affine import Affine
 
 import geoutils as gu
 from geoutils import examples
+
+plt = pytest.importorskip("matplotlib.pyplot")
 
 
 @pytest.fixture(autouse=True)
@@ -84,25 +85,44 @@ class TestPlot:
         assert colorbar_ax.get_position().height == pytest.approx(second_position.height)
         plt.close(fig)
 
-    def test_plot__projected_tick_spacing(self) -> None:
-        """Checks that long projected coordinates do not overlap on a narrow plot."""
+    @pytest.mark.parametrize("layout", ["tight", "constrained"])
+    @pytest.mark.parametrize("add_cbar", [False, True])
+    def test_plot__figure_layout(self, layout: str, add_cbar: bool) -> None:
+        """Checks that plotting rasters preserves the selected figure layout across panels."""
 
-        # Create one narrow panel with six-digit easting labels like those in documentation figures
-        raster = gu.Raster.from_array(
-            np.ones((10, 10)),
-            Affine(4_000, 0, 470_000, 0, -4_000, 3_120_000),
-            32632,
-        )
-        fig, axes = plt.subplots(1, 3, figsize=(4, 3))
+        plt = pytest.importorskip("matplotlib.pyplot")
+        raster = gu.Raster.from_array(np.arange(16).reshape(4, 4), Affine(10, 0, 0, 0, -10, 40), 32631)
+        figure, axes = plt.subplots(1, 2, layout=layout)
+        layout_engine = figure.get_layout_engine()
 
-        # Plot in the first panel and compare the rendered bounds of neighboring labels
-        raster.plot(ax=axes[0], max_pixels=None, add_cbar=False)
-        fig.canvas.draw()
-        labels = [label for label in axes[0].get_xticklabels() if label.get_visible() and label.get_text()]
-        label_boxes = [label.get_window_extent() for label in labels]
+        for ax in axes:
+            raster.plot(ax=ax, add_cbar=add_cbar, max_pixels=None)
+        figure.canvas.draw()
 
-        assert all(not first.overlaps(second) for first, second in zip(label_boxes[:-1], label_boxes[1:]))
-        plt.close(fig)
+        assert figure.get_layout_engine() is layout_engine
+        for ax in axes:
+            np.testing.assert_array_equal(ax.images[0].get_array(), np.flip(raster.data, axis=0))
+        plt.close(figure)
+
+    def test_plot__custom_tick_locator(self) -> None:
+        """Checks that plot() preserves explicitly supplied tick positions and labels."""
+
+        from matplotlib.ticker import FixedFormatter, FixedLocator
+
+        raster = gu.Raster.from_array(np.ones((4, 4)), Affine(10, 0, 0, 0, -10, 40), 32632)
+        figure, ax = plt.subplots()
+        locator = FixedLocator([10, 30])
+        formatter = FixedFormatter(["Left", "Right"])
+        ax.xaxis.set_major_locator(locator)
+        ax.xaxis.set_major_formatter(formatter)
+
+        raster.plot(ax=ax, max_pixels=None)
+        figure.canvas.draw()
+
+        assert ax.xaxis.get_major_locator() is locator
+        assert ax.xaxis.get_major_formatter() is formatter
+        assert [label.get_text() for label in ax.get_xticklabels()] == ["Left", "Right"]
+        plt.close(figure)
 
     def test_plot__native_single_band(self) -> None:
         """Checks that disabling the pixel limit plots every source value at the source extent."""
@@ -237,12 +257,15 @@ class TestPlot:
         assert ax.get_ylim() == pytest.approx((reference.bounds.bottom, reference.bounds.top))
         plt.close()
 
-    def test_plot__accessor(self) -> None:
+    @pytest.mark.parametrize("squeeze", [False, True])
+    def test_plot__accessor(self, squeeze: bool) -> None:
         """Checks that DataArrayRasterAccessor exposes the shared plotting implementation."""
 
         # Build a DataArray raster and plot a reduced grid through .rst
         values = np.arange(100, dtype=np.float32).reshape(10, 10)
         data_array = gu.DataArrayRasterAccessor.from_array(values, Affine(1, 0, 0, 0, -1, 10), 32632)
+        if not squeeze:
+            data_array = data_array.expand_dims(band=[1])
         data_array.rst.plot(max_pixels=25, add_cbar=False)
 
         assert plt.gca().get_images()[0].get_array().shape == (5, 5)

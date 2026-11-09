@@ -5,9 +5,10 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
+#
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+# http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -29,6 +30,7 @@ from rasterio.enums import Resampling
 
 from geoutils._dispatch import get_geo_attr, has_geo_attr, is_dask_array
 from geoutils._misc import import_optional
+from geoutils.exceptions import InvalidCRSError
 from geoutils.raster.referencing import _default_nodata
 from geoutils.vector.plotting import _create_colorbar_axes, _get_reference_bbox, _reduce_tick_label_overlap
 
@@ -72,7 +74,7 @@ def _default_grid_size(source: RasterBase, target_crs: CRS | None) -> tuple[int,
     if target_crs is None:
         return source.width, source.height
     if source.crs is None:
-        raise ValueError("A raster without a CRS cannot be plotted in a reference CRS.")
+        raise InvalidCRSError("A raster without a CRS cannot be plotted in a reference CRS.")
     if CRS.from_user_input(source.crs) == target_crs:
         return source.width, source.height
 
@@ -226,6 +228,8 @@ def _plot_raster(
     data = display.data if display.count == 1 else display.data[np.array(bands) - 1, :, :]
     if is_dask_array(data):
         data = cast(Any, data).compute()
+    if display.count == 1 and data.ndim == 3:
+        data = data[0]
 
     # Reorder RGB(A) bands for imshow and omit their colorbar
     if isinstance(bands, abc.Sequence):
@@ -291,7 +295,9 @@ def _plot_raster(
             cbar.set_label(cbar_title)
 
     plt.sca(ax0)
-    plt.tight_layout()
+    # Apply the default spacing without replacing a selected figure layout
+    if ax0.figure.get_layout_engine() is None:
+        ax0.figure.tight_layout()
     _reduce_tick_label_overlap(ax0)
     if savefig_fname:
         plt.savefig(savefig_fname)

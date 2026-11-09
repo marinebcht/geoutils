@@ -20,7 +20,6 @@
 
 from __future__ import annotations
 
-import warnings
 from copy import copy
 from typing import TYPE_CHECKING, Any, Callable, Literal, cast, overload
 
@@ -30,9 +29,15 @@ import pandas as pd
 import rasterio as rio
 
 from geoutils._config import config
-from geoutils._dispatch import _check_match_points, _get_pointcloud_interface, is_dask_geodataframe
+from geoutils._dispatch import (
+    _check_match_points,
+    _check_nodata_propagation,
+    _get_pointcloud_interface,
+    is_dask_geodataframe,
+)
 from geoutils._misc import import_optional
 from geoutils._typing import DTypeLike, NDArrayBool, NDArrayNum, Number
+from geoutils.exceptions import InvalidResamplingError, _warn
 from geoutils.multiproc import MultiprocConfig
 from geoutils.multiproc.chunked import cached_cumsum, normalize_chunks
 from geoutils.multiproc.mparray import block_bounds_from_chunks
@@ -47,6 +52,7 @@ from geoutils.operators.interpolator import (
     _regular_interpolation_method,
     _resolve_interpolator,
 )
+from geoutils.operators.methods import _resampling_operator
 from geoutils.operators.neighbours import (
     GridCoverage,
     GridNeighbours,
@@ -61,7 +67,6 @@ from geoutils.operators.nodata import (
     NodataChoice,
     NodataPropagation,
     _resolve_nodata_handling,
-    _validate_nodata_propagation,
 )
 from geoutils.operators.reducer import Mean, Reducer, _CallableReducer
 from geoutils.operators.weighting import _with_error_structure
@@ -138,8 +143,8 @@ def _interpolate_array(
     resolved_dst_shape = (source.shape[-2], source.shape[-1]) if dst_shape is None else dst_shape
     normalized_method: Literal["nearest", "linear"] = "linear" if method == "bilinear" else method
     if normalized_method not in ("nearest", "linear"):
-        raise ValueError(f"Unknown interpolation method: {method!r}.")
-    propagation = _validate_nodata_propagation(nodata_propagation)
+        raise InvalidResamplingError(f"Unknown interpolation method: {method!r}.")
+    propagation = _check_nodata_propagation(nodata_propagation)
     src_rows, src_cols = _destination_pixel_indices(src_transform, dst_transform, resolved_dst_shape)
 
     # Interpolate each band independently because nodata locations can differ between bands
@@ -193,10 +198,8 @@ def _interp_points_base(
     array: NDArrayNum,
     transform: rio.transform.Affine,
     points: tuple[Number, Number] | tuple[NDArrayNum, NDArrayNum],
-    area_or_point: Literal["Area", "Point"] | None = None,
-    method: InterpolationMethodLike | None = None,
+    method: InterpolationMethodLike = "linear",
     dist_nodata_spread: Literal["half_order_up", "half_order_down"] | int | None = None,
-    shift_area_or_point: bool | None = None,
     force_scipy_function: Literal["map_coordinates", "interpn"] | None = None,
     nodata_propagation: NodataPropagation = "nearest",
     *,
@@ -215,10 +218,8 @@ def _interp_points_base(
     array: NDArrayNum,
     transform: rio.transform.Affine,
     points: tuple[Number, Number] | tuple[NDArrayNum, NDArrayNum] | None,
-    area_or_point: Literal["Area", "Point"] | None = None,
-    method: InterpolationMethodLike | None = None,
+    method: InterpolationMethodLike = "linear",
     dist_nodata_spread: Literal["half_order_up", "half_order_down"] | int | None = None,
-    shift_area_or_point: bool | None = None,
     force_scipy_function: Literal["map_coordinates", "interpn"] | None = None,
     nodata_propagation: NodataPropagation = "nearest",
     *,
@@ -237,10 +238,8 @@ def _interp_points_base(
     array: NDArrayNum,
     transform: rio.transform.Affine,
     points: tuple[Number, Number] | tuple[NDArrayNum, NDArrayNum] | None,
-    area_or_point: Literal["Area", "Point"] | None = None,
-    method: InterpolationMethodLike | None = None,
+    method: InterpolationMethodLike = "linear",
     dist_nodata_spread: Literal["half_order_up", "half_order_down"] | int | None = None,
-    shift_area_or_point: bool | None = None,
     force_scipy_function: Literal["map_coordinates", "interpn"] | None = None,
     nodata_propagation: NodataPropagation = "nearest",
     *,
@@ -258,10 +257,8 @@ def _interp_points_base(
     array: NDArrayNum,
     transform: rio.transform.Affine,
     points: tuple[Number, Number] | tuple[NDArrayNum, NDArrayNum] | None,
-    area_or_point: Literal["Area", "Point"] | None = None,
-    method: InterpolationMethodLike | None = None,
+    method: InterpolationMethodLike = "linear",
     dist_nodata_spread: Literal["half_order_up", "half_order_down"] | int | None = None,
-    shift_area_or_point: bool | None = None,
     force_scipy_function: Literal["map_coordinates", "interpn"] | None = None,
     nodata_propagation: NodataPropagation = "nearest",
     return_interpolator: bool = False,
@@ -279,9 +276,6 @@ def _interp_points_base(
     The private validity-only option follows _resample_at_points(); its conversion happens within this loaded array.
     """
 
-    # If interpolation method undefined, default to the global system config
-    if method is None:
-        method = config["interpolation_method"]
     method = _resolve_interpolator(method)
 
     # Convert availability within the current block, preserving masked cells without copying the source values
@@ -299,7 +293,7 @@ def _interp_points_base(
         array = array.filled(np.nan)
 
     # Check the public missing-data option before passing it to a built-in or custom method
-    propagation = _validate_nodata_propagation(nodata_propagation)
+    propagation = _check_nodata_propagation(nodata_propagation)
 
     if isinstance(method, RasterConvolution):
         # GDAL-style kernels use source pixel spacing, including on a rotated raster grid
@@ -311,11 +305,8 @@ def _interp_points_base(
                     x,
                     y,
                     transform=transform,
-                    area_or_point=area_or_point,
-                    shift_area_or_point=shift_area_or_point,
                     op=np.float64,
                 )
-                rows, columns = rows - 0.5, columns - 0.5
             else:
                 rows, columns = array_indices
             return method._interpolate_grid(array, rows, columns, propagation)
@@ -345,8 +336,6 @@ def _interp_points_base(
             transform,
             points,
             method,
-            area_or_point=area_or_point,
-            shift_area_or_point=shift_area_or_point,
             nodata_propagation=propagation,
             array_indices=array_indices,
             band=source_band,
@@ -361,9 +350,7 @@ def _interp_points_base(
             array,
             transform,
             points,
-            area_or_point=area_or_point,
             method=method._wrapped_operator,
-            shift_area_or_point=shift_area_or_point,
             nodata_propagation=propagation,
             dist_nodata_spread=dist_nodata_spread,
             array_indices=array_indices,
@@ -382,8 +369,6 @@ def _interp_points_base(
             transform=transform,
             points=points,
             operator=method,
-            area_or_point=area_or_point,
-            shift_area_or_point=shift_area_or_point,
             nodata_propagation=propagation,
             dist_nodata_spread=dist_nodata_spread,
             band=source_band,
@@ -404,8 +389,6 @@ def _interp_points_base(
                     x,
                     y,
                     transform=transform,
-                    area_or_point=area_or_point,
-                    shift_area_or_point=shift_area_or_point,
                     op=_point_index_type(x, y),
                 )
             else:
@@ -433,13 +416,11 @@ def _interp_points_base(
         assert points is not None
         x, y = points
 
-    # Get lower-left corner coordinates
+    # Get pixel center coordinates along both axes
     xycoords = _coords(
         transform=transform,
         shape=(array.shape[0], array.shape[1]),
-        area_or_point=area_or_point,
         grid=False,
-        shift_area_or_point=shift_area_or_point,
     )
 
     # Let interpolation outside the bounds not raise any error by default
@@ -486,8 +467,6 @@ def _resample_points_base(
         transform,
         points,
         method,
-        area_or_point=kwargs["area_or_point"],
-        shift_area_or_point=False,
         nodata_propagation=kwargs["nodata_propagation"],
         dist_nodata_spread=kwargs["dist_nodata_spread"],
         neighborhood=cast(GridNeighbours, method.default_neighborhood),
@@ -619,10 +598,10 @@ def _dask_resample_points(
         points[0],
         points[1],
         transform=transform,
-        area_or_point=kwargs["area_or_point"],
-        shift_area_or_point=kwargs["shift_area_or_point"],
         op=_point_index_type(*points),
     )
+    if isinstance(kwargs["method"], Reducer):
+        src_rows, src_cols = src_rows + 0.5, src_cols + 0.5
 
     # Overlap for the neighborhood and nodata mask
     depth = max(_compute_resampling_overlap(kwargs["method"]), kwargs.get("dist_nodata_spread") or 0)
@@ -632,17 +611,24 @@ def _dask_resample_points(
 
     # Expand dask array for overlapping computations
     depths = (min(depth, darr.shape[0]), min(depth, darr.shape[1]))
-    expanded = da.overlap.overlap(darr, depth={0: depths[0], 1: depths[1]}, boundary="nearest")
+    expanded = da.overlap.overlap(darr, depth={0: depths[0], 1: depths[1]}, boundary="none")
 
     # Recover core chunk boundaries after any automatic merging required for overlap
-    core_chunks = [tuple(size - 2 * depths[index] for size in axis) for index, axis in enumerate(expanded.chunks)]
+    core_chunks = []
+    for axis, axis_depth in zip(expanded.chunks, depths):
+        # Edge blocks overlap only with their existing neighbors
+        core_chunks.append(
+            tuple(size - axis_depth * ((index > 0) + (index < len(axis) - 1)) for index, size in enumerate(axis))
+        )
     starts = [cached_cumsum(axis, initial_zero=True) for axis in core_chunks]
+    row_starts = np.maximum(0, np.asarray(starts[0][:-1]) - depths[0])
+    col_starts = np.maximum(0, np.asarray(starts[1][:-1]) - depths[1])
     num_chunks = expanded.numblocks
 
     # Get samples indices per blocks
     ind_per_block = _get_interp_indices_per_block(
-        points_arr[0, :],
-        points_arr[1, :],
+        left + np.clip(src_cols, 0, darr.shape[1] - 1) * res[0],
+        top - np.clip(src_rows, 0, darr.shape[0] - 1) * res[1],
         starts,
         num_chunks,
         res[0],
@@ -658,8 +644,8 @@ def _dask_resample_points(
     indexes_yi, indexes_xi = np.unravel_index(np.arange(len(blocks)), shape=(num_chunks[0], num_chunks[1]))
     block_ids = [
         {
-            "xstart": left + (starts[1][indexes_xi[i]] - depths[1]) * res[0],
-            "ystart": top - (starts[0][indexes_yi[i]] - depths[0]) * res[1],
+            "xstart": left + col_starts[indexes_xi[i]] * res[0],
+            "ystart": top - row_starts[indexes_yi[i]] * res[1],
             "xres": res[0],
             "yres": res[1],
         }
@@ -674,16 +660,16 @@ def _dask_resample_points(
         block_kwargs = kwargs.copy()
         method_name = None if isinstance(kwargs["method"], Reducer) else _regular_interpolation_method(kwargs["method"])
         if method_name in ("nearest", "linear"):
-            row_offset = starts[0][indexes_yi[i]] - depths[0]
-            col_offset = starts[1][indexes_xi[i]] - depths[1]
+            row_offset = row_starts[indexes_yi[i]]
+            col_offset = col_starts[indexes_xi[i]]
             block_kwargs["array_indices"] = (
                 src_rows[ind_per_block[i]] - row_offset,
                 src_cols[ind_per_block[i]] - col_offset,
             )
         elif isinstance(kwargs["method"], (Interpolator, Reducer)):
             block_kwargs["source_index_offset"] = (
-                starts[0][indexes_yi[i]] - depths[0],
-                starts[1][indexes_xi[i]] - depths[1],
+                row_starts[indexes_yi[i]],
+                col_starts[indexes_xi[i]],
             )
             block_kwargs["source_shape"] = darr.shape
         list_interp.append(
@@ -712,7 +698,7 @@ def _dask_resample_points(
     # Join into one array using a floating type whenever source values cannot represent NaN
     interp_points = da.from_delayed(joined, shape=(len(points[0]),), dtype=output_dtype)
 
-    # Padded edge chunks repeat their outer cells, so restore the bounds of the complete source raster
+    # Restore the point bounds of the complete source raster
     margin = 0 if isinstance(kwargs["method"], Reducer) else 0.5
     inside = (src_rows >= -margin) & (src_rows < darr.shape[0] - margin)
     inside &= (src_cols >= -margin) & (src_cols < darr.shape[1] - margin)
@@ -791,13 +777,13 @@ def _resample_points_partition(
         x,
         y,
         transform=source_raster.transform,
-        area_or_point=source_raster.area_or_point,
-        shift_area_or_point=interp_options["shift_area_or_point"],
         op=_point_index_type(x, y),
     )
     # Detect partitions with no raster overlap before constructing interpolation work
     # Include outer half pixels accepted by nearest and linear interpolation when selecting partitions
     operator = interp_options["method"]
+    if isinstance(operator, Reducer):
+        i, j = i + 0.5, j + 0.5
     method_name = None if isinstance(operator, Reducer) else _regular_interpolation_method(operator)
     margin = 0.5 if method_name in {"nearest", "linear"} else 0
     ind_outofbounds: NDArrayBool = (i < -margin) | (j < -margin)
@@ -835,7 +821,6 @@ def _resample_points_dask_pointcloud(
     input_latlon: bool,
     as_array: bool,
     nodata_handling: NodataChoice | None,
-    shift_area_or_point: bool | None,
     force_scipy_function: Literal["map_coordinates", "interpn"] | None,
     return_interpolator: bool,
     extra_kwargs: dict[str, Any],
@@ -868,7 +853,6 @@ def _resample_points_dask_pointcloud(
         "band": band,
         "input_latlon": False,
         "nodata_handling": nodata_handling,
-        "shift_area_or_point": shift_area_or_point,
         "force_scipy_function": force_scipy_function,
         "return_interpolator": False,
     }
@@ -1023,8 +1007,6 @@ def _multiproc_resample_points(
             points[0],
             points[1],
             transform=rst.transform,
-            area_or_point=kwargs["area_or_point"],
-            shift_area_or_point=kwargs["shift_area_or_point"],
             op=_point_index_type(*points),
         )
 
@@ -1065,7 +1047,7 @@ def _multiproc_resample_points(
 
     # Select the requested band for worker reads, restoring it after calculation or failure
     original_bands = rst.bands
-    rst._bands = (band,)
+    rst._bands = (original_bands[band - 1],)
     try:
         # Create tasks for multiprocessing
         tasks = []
@@ -1134,7 +1116,6 @@ def _prepare_resampling_options(
     coverage: GridCoverage | None,
     masked: bool,
     nodata_handling: NodataChoice | None,
-    shift_area_or_point: bool | None,
     force_scipy_function: Literal["map_coordinates", "interpn"] | None,
     return_interpolator: bool,
     _validity_only: bool,
@@ -1167,7 +1148,7 @@ def _prepare_resampling_options(
         else:
             operator = _CallableReducer(method, masked=masked)
     else:
-        operator = _resolve_interpolator(config["interpolation_method"] if method is None else method)
+        operator = _resampling_operator(config["raster_resampling_method"] if method is None else method)
     if error_structure is not None:
         operator = _with_error_structure(operator, error_structure)
 
@@ -1206,12 +1187,11 @@ def _prepare_resampling_options(
             if fractional_shape is None or offsets != set(GridNeighbours(size=size, shape=fractional_shape).offsets):
                 raise ValueError("Area coverage requires a square or circular GridNeighbours window.")
             fractional_window = size
-        shift_area_or_point = False
         order = None
         if nodata_handling is None:
             nodata_handling = "ignore"
         elif isinstance(nodata_handling, str) and nodata_handling.lower() == "nearest":
-            raise ValueError("Nearest-source nodata handling requires an Interpolator.")
+            raise InvalidResamplingError("Nearest-source nodata handling requires an Interpolator.")
     else:
         if window is not None or window_shape is not None:
             raise ValueError("Window reduction requires a Reducer or callable.")
@@ -1232,11 +1212,9 @@ def _prepare_resampling_options(
 
     # Common options for loaded arrays and worker tiles
     return {
-        "area_or_point": source_raster.area_or_point,
         "method": operator,
         "dist_nodata_spread": spread_distance,
         "nodata_propagation": propagation,
-        "shift_area_or_point": shift_area_or_point,
         "force_scipy_function": force_scipy_function,
         "return_interpolator": return_interpolator,
         "source_band": band,
@@ -1263,11 +1241,9 @@ def _prepare_resampling_points(
 
     # Extract raster metadata for later checks and conversions
     transform = source_raster.transform
-    area_or_point = source_raster.area_or_point
     shape = source_raster.shape
     operator = options["method"]
     fractional_window = options["fractional_window"]
-    shift_area_or_point = options["shift_area_or_point"]
 
     # Convert from latlon if necessary
     pts = pts_xy
@@ -1292,8 +1268,6 @@ def _prepare_resampling_points(
                 x,
                 y,
                 transform=transform,
-                area_or_point=area_or_point,
-                shift_area_or_point=shift_area_or_point,
                 op=_point_index_type(x, y),
             )
 
@@ -1318,7 +1292,7 @@ def _prepare_resampling_points(
 
         # Warn before returning missing values for an entirely outside interpolation request
         if warn_outside and not np.any(~ind_outofbounds) and isinstance(operator, Interpolator):
-            warnings.warn("All provided points were outside of raster bounds, returning only NaNs.")
+            _warn("All provided points were outside of raster bounds, returning only NaNs.")
         return (x, y), ~ind_outofbounds, input_scalar
     return None, np.empty(0, dtype=bool), input_scalar
 
@@ -1400,7 +1374,6 @@ def _resample_at_points(
     input_latlon: bool = False,
     as_array: bool = False,
     nodata_handling: NodataChoice | None = None,
-    shift_area_or_point: bool | None = None,
     force_scipy_function: Literal["map_coordinates", "interpn"] | None = None,
     return_interpolator: bool = False,
     mp_config: MultiprocConfig | None = None,
@@ -1443,7 +1416,6 @@ def _resample_at_points(
         coverage=coverage,
         masked=masked,
         nodata_handling=nodata_handling,
-        shift_area_or_point=shift_area_or_point,
         force_scipy_function=force_scipy_function,
         return_interpolator=return_interpolator,
         _validity_only=_validity_only,
@@ -1479,7 +1451,6 @@ def _resample_at_points(
                 "band": band,
                 "input_latlon": input_latlon,
                 "nodata_handling": nodata_handling,
-                "shift_area_or_point": options["shift_area_or_point"],
                 "force_scipy_function": force_scipy_function,
                 "return_interpolator": return_interpolator,
                 "coverage": coverage,
@@ -1505,7 +1476,6 @@ def _resample_at_points(
             input_latlon=input_latlon,
             as_array=as_array,
             nodata_handling=nodata_handling,
-            shift_area_or_point=options["shift_area_or_point"],
             force_scipy_function=force_scipy_function,
             return_interpolator=return_interpolator,
             extra_kwargs={

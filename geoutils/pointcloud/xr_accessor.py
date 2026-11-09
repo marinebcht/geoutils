@@ -21,8 +21,6 @@
 from __future__ import annotations
 
 import inspect
-import pathlib
-import warnings
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Iterable, Literal
 
@@ -34,9 +32,24 @@ from affine import Affine
 from pyproj import CRS, Transformer
 from rasterio.coords import BoundingBox
 
-from geoutils._dispatch import _clip_geometry, _get_reproject_crs, get_geo_attr, has_geo_attr, is_dask_array
+from geoutils._config import config
+from geoutils._dispatch import (
+    _check_same_crs,
+    _clip_geometry,
+    _get_reproject_crs,
+    get_geo_attr,
+    has_geo_attr,
+    is_dask_array,
+)
 from geoutils._misc import _deprecate_keyword, import_optional
 from geoutils._xarray import _rebuild_dataset, _same_coordinate, _select_dataset_variables
+from geoutils.exceptions import (
+    GeoUtilsDeprecationWarning,
+    InvalidCRSError,
+    InvalidGridError,
+    PointsMismatchError,
+    _warn,
+)
 from geoutils.pointcloud.base import PointCloudBase
 from geoutils.pointcloud.referencing import _point_coordinates, _point_crs
 from geoutils.sampling.subsampling import _subsample_numpy
@@ -131,6 +144,11 @@ class DataArrayPointCloudAccessor(PointCloudBase):
         return self._dataset.encoding.get("source")
 
     @property
+    def _filesystem(self) -> Any:
+        """Filesystem used to reopen the source for metadata or worker reads."""
+        return self._dataset.encoding.get("_filesystem")
+
+    @property
     def point_count(self) -> int:
         """
         Number of points in the point cloud.
@@ -146,7 +164,12 @@ class DataArrayPointCloudAccessor(PointCloudBase):
 
     @property
     def is_loaded(self) -> bool:
-        return all(value.variable._in_memory for value in (self._dataset, *self._dataset.coords.values()))
+        # The point index can store just a start, stop and step, to describe the index of the X/Y/Z points
+        # So a non-expanded point index alone should be considered NOT loaded
+        coordinates = (
+            coordinate for name, coordinate in self._dataset.coords.items() if name not in self._dataset.xindexes
+        )
+        return self._dataset.variable._in_memory and all(coordinate.variable._in_memory for coordinate in coordinates)
 
     @property
     def bounds(self) -> BoundingBox:
@@ -256,6 +279,9 @@ class DataArrayPointCloudAccessor(PointCloudBase):
         result = self._dataset.coords[new_data_name].copy().rename(new_data_name)
         result = result.drop_vars(new_data_name).assign_coords({self.data_name: self._dataset.variable})
         result.attrs = self._dataset.attrs.copy()
+        for key in ("source", "_filesystem"):
+            if key in self._dataset.encoding:
+                result.encoding[key] = self._dataset.encoding[key]
         if self._dataset.attrs.get("geometry_z"):
             result = result.assign_coords(_geometry_z=self._dataset.variable)
         result.attrs["geometry_z"] = False
@@ -265,17 +291,22 @@ class DataArrayPointCloudAccessor(PointCloudBase):
         """Return an array point result with independent metadata."""
         return output.pc.copy(deep=False)
 
-    def _cast_raster_output(self, raster: Any) -> xr.DataArray:
+    def _cast_raster_output(self, raster: Any) -> xr.DataArray | xr.Dataset:
         """Expose a gridded result through the Xarray raster accessor."""
         from geoutils.raster.xr_accessor import DataArrayRasterAccessor, open_raster
 
+        # Convert arrays or reopen file results
         if isinstance(raster, xr.DataArray):
-            raster.name = None
-            return raster
-        if not raster.is_loaded and raster.name is not None:
-            return open_raster(raster.name)
-        result = DataArrayRasterAccessor.from_array(raster.data, raster.transform, raster.crs, nodata=raster.nodata)
+            result = raster
+        elif not raster.is_loaded and raster.name is not None:
+            return open_raster(raster.name, filesystem=raster._filesystem)
+        else:
+            result = DataArrayRasterAccessor.from_array(raster.data, raster.transform, raster.crs, nodata=raster.nodata)
+
+        # Apply the configured raster representation
         result.name = None
+        if config["raster_return_type"] == "dataset":
+            return result.to_dataset(name="raster")
         return result
 
     def _select_rows(self, indices: Any) -> xr.DataArray:
@@ -370,7 +401,7 @@ class DataArrayPointCloudAccessor(PointCloudBase):
             raise ValueError("Array point clouds use Dask chunks rather than mp_config for reprojection.")
         target = CRS.from_user_input(_get_reproject_crs(ref, crs))
         if self.crs is None:
-            raise ValueError("Point reprojection requires a source CRS.")
+            raise InvalidCRSError("Point reprojection requires a source CRS.")
 
         # Equivalent X/Y systems need no new coordinates, metadata or Dask transformation tasks
         if self.crs.equals(target, ignore_axis_order=True):
@@ -431,7 +462,7 @@ class DataArrayPointCloudAccessor(PointCloudBase):
         :returns: DataArray containing the selected point rows.
         """
         if crop_geom is not None:
-            warnings.warn("Argument 'crop_geom' is deprecated, use 'bbox' instead.", DeprecationWarning, stacklevel=2)
+            _warn("Argument 'crop_geom' is deprecated, use 'bbox' instead.", GeoUtilsDeprecationWarning)
             bbox = crop_geom
         if bbox is None:
             raise ValueError("Argument 'bbox' must be passed.")
@@ -470,9 +501,10 @@ class DataArrayPointCloudAccessor(PointCloudBase):
 
         if mp_config is not None:
             raise ValueError("Array point clouds use Dask chunks rather than mp_config for clipping.")
-        geometry = _clip_geometry(mask, target_crs=self.crs)
+        # Rebuild the geometry per chunk because Shapely prepares it and GEOS mutates its cached indexes
+        geometry_wkb = _clip_geometry(mask, target_crs=self.crs).wkb
         selected = xr.apply_ufunc(
-            lambda x, y: shapely.intersects_xy(geometry, x, y),
+            lambda x, y: shapely.intersects_xy(shapely.from_wkb(geometry_wkb), x, y),
             self._dataset.coords["x"],
             self._dataset.coords["y"],
             dask="parallelized",
@@ -518,43 +550,69 @@ class DataArrayPointCloudAccessor(PointCloudBase):
             **kwargs,
         )
 
-    def to_file(self, filename: str, **kwargs: Any) -> None:
+    def to_file(
+        self, filename: str, *, filesystem: Any = None, storage_options: dict[str, Any] | None = None, **kwargs: Any
+    ) -> None:
         """
         Write points to LAS/LAZ, GeoParquet, or a geometry format.
 
         :param filename: Destination filename; its suffix selects the format.
+        :param filesystem: An existing Fsspec filesystem object whose connection settings are used to write files.
+            Cannot be combined with storage_options.
+        :param storage_options: Dictionary of connection settings used to create a Fsspec filesystem from the
+            destination URL, such as credentials or a custom server address. Cannot be combined with filesystem.
         :param kwargs: Options passed to to_las(), to_parquet(), or GeoPandas to_file().
         """
-        suffix = pathlib.Path(filename).suffix.lower()
-        if suffix in (".las", ".laz"):
-            self.to_las(filename, **kwargs)
-        elif suffix == ".parquet":
-            self.to_parquet(filename, **kwargs)
-        else:
-            self.to_geoutils()._dataset.to_file(filename, **kwargs)
 
-    def to_las(self, filename: str, *, laz_chunk_size: int | None = None, **kwargs: Any) -> None:
+        from geoutils.pointcloud.io import _write_pointcloud_array
+
+        _write_pointcloud_array(
+            self._dataset, filename, filesystem=filesystem, storage_options=storage_options, **kwargs
+        )
+
+    def to_las(
+        self,
+        filename: str,
+        *,
+        laz_chunk_size: int | None = None,
+        filesystem: Any = None,
+        storage_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
         """
         Write LAS/LAZ in numeric row partitions without constructing point geometries.
 
         :param filename: Destination LAS or LAZ file.
         :param laz_chunk_size: Number of points per compressed LAZ disk chunk. Requires Lazrs; None uses its default.
+        :param filesystem: Filesystem used to open the destination. Cannot be combined with storage_options.
+        :param storage_options: Fsspec settings for the destination URL. Cannot be combined with filesystem.
         :param kwargs: Header and partition options passed to the array LAS writer.
         """
         from geoutils.pointcloud.las import _write_array_las
 
-        _write_array_las(self._dataset, filename, laz_chunk_size=laz_chunk_size, **kwargs)
+        _write_array_las(
+            self._dataset,
+            filename,
+            laz_chunk_size=laz_chunk_size,
+            filesystem=filesystem,
+            storage_options=storage_options,
+            **kwargs,
+        )
 
-    def to_parquet(self, filename: str, **kwargs: Any) -> None:
+    def to_parquet(
+        self, filename: str, *, filesystem: Any = None, storage_options: dict[str, Any] | None = None, **kwargs: Any
+    ) -> None:
         """
         Write native GeoParquet points in bounded row groups or separate partition files.
 
         :param filename: Destination file, or directory when partitioned=True.
+        :param filesystem: Filesystem used to open the destination. Cannot be combined with storage_options.
+        :param storage_options: Fsspec settings for the destination URL. Cannot be combined with filesystem.
         :param kwargs: Partition size and compression options passed to the GeoParquet writer.
         """
         from geoutils.pointcloud.parquet import _write_point_parquet
 
-        _write_point_parquet(self._dataset, filename, **kwargs)
+        _write_point_parquet(self._dataset, filename, filesystem=filesystem, storage_options=storage_options, **kwargs)
 
 
 # Dataset accessor
@@ -608,12 +666,20 @@ def _point_dataset_support(dataset: xr.Dataset, variables: Sequence[str]) -> xr.
     compatible = _point_variables(dataset)
     source = dataset.set_coords([x_name, y_name])
     first = source[variables[0]].copy(deep=False)
+    for key in ("source", "_filesystem"):
+        if key in dataset.encoding:
+            first.encoding[key] = dataset.encoding[key]
     reference = None
     for name in compatible:
         crs = _point_crs(source[name])
         if crs is not None:
-            if reference is not None and not reference.equals(crs, ignore_axis_order=True):
-                raise ValueError("Point variables on a common dimension must have the same CRS.")
+            if reference is not None:
+                _check_same_crs(
+                    reference,
+                    crs,
+                    "Point variables on a common dimension must have the same CRS.",
+                    ignore_axis_order=True,
+                )
             reference = crs
     if reference is None:
         value = dataset.attrs.get("point_crs", dataset.attrs.get("crs"))
@@ -664,12 +730,15 @@ def _subsample_point_rows(
                     not _same_coordinate(mask.coords[left].variable, support.ds.coords[right].variable)
                     for left, right in pairs
                 ):
-                    raise ValueError("Point mask coordinates differ from the shared point support.")
+                    raise PointsMismatchError("Point mask coordinates differ from the shared point support.")
                 mask_crs = _point_crs(mask)
-                if mask_crs is not None and (
-                    support.crs is None or not mask_crs.equals(support.crs, ignore_axis_order=True)
-                ):
-                    raise ValueError("Point mask and value variables must have the same CRS.")
+                if mask_crs is not None:
+                    _check_same_crs(
+                        mask_crs,
+                        support.crs,
+                        "Point mask and value variables must have the same CRS.",
+                        ignore_axis_order=True,
+                    )
             # Check stored row labels before interpreting mask entries as positions
             dimension = support.ds.dims[0]
             if dimension in mask.coords and dimension in support.ds.coords:
@@ -963,7 +1032,7 @@ class DatasetPointCloudAccessor:
         if any(is_dask_array(axis) for axis in support.pc.to_xyz()[:2]):
             # A known destination grid avoids scanning coordinates just to discover its output shape
             if not raster_reference and options.get("bounds") is None and options.get("grid_coords") is None:
-                raise ValueError(
+                raise InvalidGridError(
                     "Gridding lazy point coordinates requires a raster ref, grid_coords or explicit bounds."
                 )
 
@@ -975,7 +1044,10 @@ class DatasetPointCloudAccessor:
 
             # Grid each active value variable on the same destination
             point = support.pc.set_data_name(name)
-            transformed[name] = getattr(point.pc, operation)(*args, **kwargs).rename(name)
+            result = getattr(point.pc, operation)(*args, **kwargs)
+            if isinstance(result, xr.Dataset):
+                result = result[next(iter(result.data_vars))]
+            transformed[name] = result.rename(name)
 
         # 4/ We combine gridded values with untouched Dataset variables
         return _rebuild_dataset(dataset, transformed)
@@ -1066,18 +1138,30 @@ class DatasetPointCloudAccessor:
         support = _point_dataset_support(dataset, selected)
         return support.pc.stats(*args, values={name: name for name in selected}, **kwargs)
 
-    def to_file(self, filename: str, *, variables: Sequence[str] | None = None, **kwargs: Any) -> None:
+    def to_file(
+        self,
+        filename: str,
+        *,
+        variables: Sequence[str] | None = None,
+        filesystem: Any = None,
+        storage_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
         """
         Write Dataset points using the format selected by the filename suffix.
 
         :param filename: Destination LAS/LAZ, GeoParquet or geometry filename.
         :param variables: Point fields to write; None selects all aligned values.
+        :param filesystem: An existing Fsspec filesystem object whose connection settings are used to write files.
+            Cannot be combined with storage_options.
+        :param storage_options: Dictionary of connection settings used to create a Fsspec filesystem from the
+            destination URL, such as credentials or a custom server address. Cannot be combined with filesystem.
         :param kwargs: Options passed to the DataArray point writer.
         """
         dataset = _prepare_point_dataset(self._obj)
         selected = _select_dataset_variables(dataset, self.compatible_variables.keys(), variables)
         support = _point_dataset_support(dataset[selected], selected)
-        support.pc.to_file(filename, **kwargs)
+        support.pc.to_file(filename, filesystem=filesystem, storage_options=storage_options, **kwargs)
 
     def to_las(
         self,
@@ -1085,6 +1169,8 @@ class DatasetPointCloudAccessor:
         *,
         variables: Sequence[str] | None = None,
         laz_chunk_size: int | None = None,
+        filesystem: Any = None,
+        storage_options: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -1095,14 +1181,26 @@ class DatasetPointCloudAccessor:
         :param filename: Destination LAS or LAZ file.
         :param variables: Point fields to write; None selects all aligned values. The first supplies LAS elevations.
         :param laz_chunk_size: Number of points per compressed LAZ disk chunk. Requires Lazrs; None uses its default.
+        :param filesystem: Filesystem used to open the destination. Cannot be combined with storage_options.
+        :param storage_options: Fsspec settings for the destination URL. Cannot be combined with filesystem.
         :param kwargs: Header and partition options.
         """
         dataset = _prepare_point_dataset(self._obj)
         selected = _select_dataset_variables(dataset, self.compatible_variables.keys(), variables)
         support = _point_dataset_support(dataset[selected], selected)
-        support.pc.to_las(filename, laz_chunk_size=laz_chunk_size, **kwargs)
+        support.pc.to_las(
+            filename, laz_chunk_size=laz_chunk_size, filesystem=filesystem, storage_options=storage_options, **kwargs
+        )
 
-    def to_parquet(self, filename: str, *, variables: Sequence[str] | None = None, **kwargs: Any) -> None:
+    def to_parquet(
+        self,
+        filename: str,
+        *,
+        variables: Sequence[str] | None = None,
+        filesystem: Any = None,
+        storage_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
         """
         Write points in the dataset to GeoParquet.
 
@@ -1111,9 +1209,11 @@ class DatasetPointCloudAccessor:
 
         :param filename: Destination file or partition directory.
         :param variables: Point value fields to write; None selects all aligned values.
+        :param filesystem: Filesystem used to open the destination. Cannot be combined with storage_options.
+        :param storage_options: Fsspec settings for the destination URL. Cannot be combined with filesystem.
         :param kwargs: Partition and compression options.
         """
         dataset = _prepare_point_dataset(self._obj)
         selected = _select_dataset_variables(dataset, self.compatible_variables.keys(), variables)
         support = _point_dataset_support(dataset[selected], selected)
-        support.pc.to_parquet(filename, **kwargs)
+        support.pc.to_parquet(filename, filesystem=filesystem, storage_options=storage_options, **kwargs)

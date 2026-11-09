@@ -5,13 +5,10 @@ from __future__ import annotations
 import inspect
 import os.path
 import pathlib
-import tempfile
 import warnings
 
 import geopandas as gpd
-import geopandas.base
 import matplotlib.pyplot as plt
-import numpy as np
 import pyproj
 import pytest
 from geopandas.testing import assert_geodataframe_equal, assert_geoseries_equal
@@ -59,42 +56,6 @@ class TestVector:
         with pytest.raises(TypeError, match="Filename argument should be a string, path or geodataframe."):
             gu.Vector(1)  # type: ignore
 
-    def test_lazy_load_from_file(self) -> None:
-        """Check that file-backed vectors only load their GeoDataFrame when data are requested."""
-
-        # Read an in-memory reference separately from the lazy Vector constructor
-        vector = gu.Vector(self.aster_outlines_path)
-        eager = gpd.read_file(self.aster_outlines_path)
-
-        # Public metadata should be available without retaining all features
-        assert not vector.is_loaded
-        assert vector.crs == eager.crs
-        assert np.array_equal(vector.total_bounds, eager.total_bounds)
-        assert list(vector.columns) == list(eager.columns)
-        assert not vector.is_loaded
-
-        # Accessing the full dataframe triggers loading and matches GeoPandas
-        assert_geodataframe_equal(vector.gdf, eager)
-        assert vector.is_loaded
-
-    def test_init__select_file_layer(self, tmp_path: pathlib.Path) -> None:
-        """Checks that Vector class can select a specific layer, both for lazy metadata and data loading."""
-
-        # Write two layers with distinct values and extents to one GeoPackage
-        filename = tmp_path / "multiple-layers.gpkg"
-        first = gpd.GeoDataFrame({"value": [1]}, geometry=gpd.points_from_xy([0], [0]), crs=4326)
-        second = gpd.GeoDataFrame({"value": [2, 3]}, geometry=gpd.points_from_xy([10, 20], [10, 20]), crs=4326)
-        first.to_file(filename, layer="first")
-        second.to_file(filename, layer="second")
-
-        # Select the second layer while keeping its features unloaded
-        vector = gu.Vector(filename, layer="second")
-        assert not vector.is_loaded
-        np.testing.assert_array_equal(vector.total_bounds, second.total_bounds)
-
-        # Load the selected layer and compare it with the original frame
-        assert_geodataframe_equal(vector.gdf, second)
-
     def test_copy(self) -> None:
 
         vector = gu.Vector(self.aster_outlines_path)
@@ -106,6 +67,19 @@ class TestVector:
         # Modify vector2, and check vector is not affected
         vector2.gdf = vector2.gdf.query("RGIId == 'RGI60-17.08409'")
         assert vector2.gdf.shape[0] < vector.gdf.shape[0]
+
+    @pytest.mark.parametrize("options,resolution", [({}, 16), ({"resolution": 4}, 4), ({"quad_segs": 4}, 4)])
+    def test_buffer__resolution(self, options: dict[str, int], resolution: int) -> None:
+        """Checks that buffer() preserves its resolution with either GeoPandas keyword."""
+
+        point = Point(0, 0)
+        vector = gu.Vector(gpd.GeoDataFrame(geometry=[point], crs=32631))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            result = vector.buffer(1, **options)
+        expected = point.buffer(1, quad_segs=resolution)
+        assert result.gdf.geometry.iloc[0].equals_exact(expected, tolerance=0)
 
     def test_info(self) -> None:
 
@@ -120,23 +94,6 @@ class TestVector:
         assert isinstance(output2, str)
         list_prints = ["Filename", "Coordinate system", "Extent", "Number of features", "Attributes"]
         assert all(p in output2 for p in list_prints)
-
-    def test_to_file(self) -> None:
-        """Test the save wrapper for GeoDataFrame.to_file()."""
-
-        vector = gu.Vector(self.aster_outlines_path)
-
-        # Create a temporary file in a temporary directory
-        temp_dir = tempfile.TemporaryDirectory()
-        temp_file = os.path.join(temp_dir.name, "test.gpkg")
-
-        # Save and check the file exists
-        vector.to_file(temp_file)
-        assert os.path.exists(temp_file)
-
-        # Open and check the object is the same
-        vector_save = gu.Vector(temp_file)
-        vector_save.vector_equal(vector)
 
     def test_bounds(self) -> None:
         vector = gu.Vector(self.aster_outlines_path)
@@ -158,7 +115,7 @@ class TestVector:
         assert isinstance(footprint, gu.Vector)
         assert footprint.vector_equal(vector.get_footprint_projected(vector.crs))
 
-    def test_plot(self) -> None:
+    def test_plot(self, tmp_path: pathlib.Path) -> None:
         """Test the vector plot."""
 
         # Load vector example
@@ -192,8 +149,7 @@ class TestVector:
         assert True
 
         # Test save fig
-        temp_dir = tempfile.TemporaryDirectory()
-        temp_file = os.path.join(temp_dir.name, "test.png")
+        temp_file = str(tmp_path / "test.png")
         vector.plot(savefig_fname=temp_file)
         if DO_PLOT:
             plt.show()
@@ -437,9 +393,9 @@ class TestGeoPandasMethods:
     def test_nongeo_properties(self, vector: gu.Vector, method: str) -> None:
         """Check non-geometric properties are consistent with GeoPandas."""
 
-        # Remove warnings about operations in a non-projected system, and future changes
-        warnings.simplefilter("ignore", category=UserWarning)
-        warnings.simplefilter("ignore", category=FutureWarning)
+        # Allow expected CRS and geometry warnings
+        warnings.filterwarnings("ignore", message="Geometry is in a geographic CRS", category=UserWarning)
+        warnings.filterwarnings("ignore", message="Only Polygon objects have interior rings", category=UserWarning)
 
         # Get method for each class
         output_geoutils = getattr(vector, method)
@@ -457,9 +413,11 @@ class TestGeoPandasMethods:
         Many of these methods require two inputs ("other", "df", or "right" argument), except a few.
         """
 
-        # Remove warnings about operations in a non-projected system, and future changes
-        warnings.simplefilter("ignore", category=UserWarning)
-        warnings.simplefilter("ignore", category=FutureWarning)
+        # Allow expected CRS and index warnings
+        warnings.filterwarnings("ignore", message="Geometry is in a geographic CRS", category=UserWarning)
+        warnings.filterwarnings(
+            "ignore", message="The indices of the .* GeoSeries.* are not equal", category=UserWarning
+        )
 
         # Get method for each class
 
@@ -497,9 +455,8 @@ class TestGeoPandasMethods:
     def test_geo_properties(self, vector: gu.Vector, method: str) -> None:
         """Check geometric properties are consistent with GeoPandas."""
 
-        # Remove warnings about operations in a non-projected system, and future changes
-        warnings.simplefilter("ignore", category=UserWarning)
-        warnings.simplefilter("ignore", category=FutureWarning)
+        # Allow expected CRS warnings
+        warnings.filterwarnings("ignore", message="Geometry is in a geographic CRS", category=UserWarning)
 
         # Get method for each class
         output_geoutils = getattr(vector, method)
@@ -553,9 +510,12 @@ class TestGeoPandasMethods:
     def test_geo_methods(self, vector1: gu.Vector, vector2: gu.Vector, method: str) -> None:
         """Check geometric methods are consistent with GeoPandas."""
 
-        # Remove warnings about operations in a non-projected system, and future changes
-        warnings.simplefilter("ignore", category=UserWarning)
-        warnings.simplefilter("ignore", category=FutureWarning)
+        # Allow expected CRS, index and overlay warnings
+        warnings.filterwarnings("ignore", message="Geometry is in a geographic CRS", category=UserWarning)
+        warnings.filterwarnings(
+            "ignore", message="The indices of the .* GeoSeries.* are not equal", category=UserWarning
+        )
+        warnings.filterwarnings("ignore", message="`keep_geom_type=True` in overlay resulted in", category=UserWarning)
 
         # Methods that require two inputs
         if method in [

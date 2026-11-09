@@ -7,21 +7,20 @@ from __future__ import annotations
 import os
 import pathlib
 import re
-import tempfile
 import warnings
 from pathlib import Path
-from tempfile import TemporaryFile
+from typing import Literal
 
 import numpy as np
 import pytest
 import rasterio as rio
 import xarray as xr
-from PIL import Image
 from pyproj import CRS
 
 import geoutils as gu
 from geoutils import examples
 from geoutils._typing import DTypeLike, MArrayNum, NDArrayNum
+from geoutils.exceptions import GridMismatchError, InvalidNodataError
 from geoutils.raster.raster import _default_nodata, _default_rio_attrs
 
 DO_PLOT = False
@@ -53,20 +52,26 @@ class TestRaster:
         assert isinstance(r2, gu.Raster)
 
         # Fourth, rio.Dataset
-        ds = rio.open(example)
-        r3 = gu.Raster(ds)
-        assert isinstance(r3, gu.Raster)
-        assert r3.name is not None
+        with rio.open(example) as ds:
+            r3 = gu.Raster(ds)
+            assert isinstance(r3, gu.Raster)
+            assert r3.name is not None
 
         # Finally, as memoryfile
-        memfile = rio.MemoryFile(open(example, "rb"))
-        r4 = gu.Raster(memfile)
-        assert isinstance(r4, gu.Raster)
+        with rio.MemoryFile(path.read_bytes()) as memfile:
+            r4 = gu.Raster(memfile)
+            assert isinstance(r4, gu.Raster)
 
-        # All rasters should be equal
-        assert all(
-            [r0.raster_equal(r1), r0.raster_equal(r1), r0.raster_equal(r2), r0.raster_equal(r3), r0.raster_equal(r4)]
-        )
+            # All rasters should be equal
+            assert all(
+                [
+                    r0.raster_equal(r1),
+                    r0.raster_equal(r1),
+                    r0.raster_equal(r2),
+                    r0.raster_equal(r3),
+                    r0.raster_equal(r4),
+                ]
+            )
 
         # For re-instantiation via Raster (r2 above), we check the behaviour:
         # By default, raster were unloaded, and were loaded during raster_equal() independently
@@ -237,186 +242,6 @@ class TestRaster:
         assert "Lower right corner:" not in result
         assert not raster.is_loaded
 
-    def test_load(self) -> None:
-        """
-        Test that loading metadata and data works for all possible cases.
-        """
-        # Test 0 - test that loading explicitly via load() or implicitly via .data is similar
-        r_explicit = gu.Raster(self.landsat_b4_path, load_data=True)
-        r_implicit = gu.Raster(self.landsat_b4_path)
-
-        assert r_explicit.raster_equal(r_implicit)
-
-        # Same for a multi-band raster
-        r_explicit_rgb = gu.Raster(self.landsat_rgb_path, load_data=True)
-        r_implicit_rgb = gu.Raster(self.landsat_rgb_path)
-
-        assert r_explicit_rgb.raster_equal(r_implicit_rgb)
-
-        # Test 1 - loading metadata only, single band
-        # For the first example with Landsat B4
-        r = gu.Raster(self.landsat_b4_path)
-
-        assert not r.is_loaded
-        assert r.driver == "GTiff"
-        assert r.width == 193
-        assert r.height == 167
-        assert r.shape == (r.height, r.width)
-        assert r.count == 1
-        assert r._count_on_disk == 1
-        assert r.bands == (1,)
-        assert r._bands_on_disk == (1,)
-        assert r.dtype == "uint8"
-        assert r.transform == rio.transform.Affine(30.0, 0.0, 489340.0, 0.0, -30.0, 3098570.0)
-        assert np.array_equal(r.res, [30.0, 30.0])
-        assert r.bounds == rio.coords.BoundingBox(left=489340.0, bottom=3093560.0, right=495130.0, top=3098570.0)
-        assert r.crs == rio.crs.CRS.from_epsg(32645)
-        assert r.footprint.vector_equal(r.get_footprint_projected(r.crs))
-
-        # And the second example with ASTER DEM
-        r2 = gu.Raster(self.aster_dem_path)
-
-        assert not r2.is_loaded
-        assert r2.driver == "GTiff"
-        assert r2.width == 165
-        assert r2.height == 124
-        assert r2.shape == (r2.height, r2.width)
-        assert r2.count == 1
-        assert r._count_on_disk == 1
-        assert r.bands == (1,)
-        assert r._bands_on_disk == (1,)
-        assert r2.dtype == "float32"
-        assert r2.transform == rio.transform.Affine(30.0, 0.0, 626785.0, 0.0, -30.0, 4837025.0)
-        assert np.array_equal(r2.res, [30.0, 30.0])
-        assert r2.bounds == rio.coords.BoundingBox(left=626785.0, bottom=4833305.0, right=631735.0, top=4837025.0)
-        assert r2.crs == rio.crs.CRS.from_epsg(32718)
-        assert r2.footprint.vector_equal(r2.get_footprint_projected(r2.crs))
-
-        # Test 2 - loading the data afterward
-        r.load()
-        assert r.is_loaded
-        assert r.count == 1
-        assert r._count_on_disk == 1
-        assert r.bands == (1,)
-        assert r._bands_on_disk == (1,)
-        assert r.data.shape == (r.height, r.width)
-
-        # Test 3 - single band, loading data
-        r = gu.Raster(self.landsat_b4_path, load_data=True)
-        assert r.is_loaded
-        assert r.count == 1
-        assert r._count_on_disk == 1
-        assert r.bands == (1,)
-        assert r._bands_on_disk == (1,)
-        assert r.data.shape == (r.height, r.width)
-
-        # Test 4 - multiple bands, load all bands
-        r = gu.Raster(self.landsat_rgb_path, load_data=True)
-        assert r.count == 3
-        assert r._count_on_disk == 3
-        assert r.bands == (
-            1,
-            2,
-            3,
-        )
-        assert r._bands_on_disk == (
-            1,
-            2,
-            3,
-        )
-        assert r.data.shape == (r.count, r.height, r.width)
-
-        # Test 5 - multiple bands, load one band only
-        r = gu.Raster(self.landsat_rgb_path, load_data=True, bands=1)
-        assert r.count == 1
-        assert r._count_on_disk == 3
-        assert r.bands == (1,)
-        assert r._bands_on_disk == (1, 2, 3)
-        assert r.data.shape == (r.height, r.width)
-
-        # Test 6 - multiple bands, load a list of bands
-        r = gu.Raster(self.landsat_rgb_path, load_data=True, bands=[2, 3])
-        assert r.count == 2
-        assert r._count_on_disk == 3
-        assert r.bands == (1, 2)
-        assert r._bands_on_disk == (1, 2, 3)
-        assert r.data.shape == (r.count, r.height, r.width)
-
-        # Test 7 - load a single band a posteriori calling load()
-        r = gu.Raster(self.landsat_rgb_path)
-        r.load(bands=1)
-        assert r.count == 1
-        assert r._count_on_disk == 3
-        assert r.bands == (1,)
-        assert r._bands_on_disk == (1, 2, 3)
-        assert r.data.shape == (r.height, r.width)
-
-        # Test 8 - load a list of band a posteriori calling load()
-        r = gu.Raster(self.landsat_rgb_path)
-        r.load(bands=[2, 3])
-        assert r.count == 2
-        assert r._count_on_disk == 3
-        assert r.bands == (1, 2)
-        assert r._bands_on_disk == (1, 2, 3)
-        assert r.data.shape == (r.count, r.height, r.width)
-
-        # Check that errors are raised when appropriate
-        with pytest.raises(ValueError, match="Data are already loaded."):
-            r.load()
-        with pytest.raises(
-            AttributeError,
-            match="Cannot load as name is not set anymore. Did you manually update the name attribute?",
-        ):
-            r = gu.Raster(self.landsat_b4_path)
-            r._name = None
-            r.load()
-
-    @pytest.mark.parametrize("example", [landsat_b4_path, aster_dem_path, landsat_rgb_path])
-    def test_load_only_mask(self, example: str) -> None:
-        """
-        Test that loading only mask works properly.
-        """
-
-        # Load raster with and without loading
-        r_loaded = gu.Raster(example, load_data=True)
-        r_notloaded = gu.Raster(example)
-
-        # Get the mask for the two options
-        mask_loaded = np.ma.getmaskarray(r_loaded.data)
-        mask_notloaded = r_notloaded._load_only_mask()
-
-        # Data should not be loaded and masks should be equal
-        assert not r_notloaded.is_loaded
-        assert np.array_equal(mask_notloaded, mask_loaded)
-
-    @pytest.mark.parametrize("bands", [2, [2, 3]])
-    def test_load_only_mask__selected_bands_downsample(self, bands: int | list[int]) -> None:
-        """Checks that selected band masks match loaded data after downsampling without loading the source."""
-
-        # Read a reduced mask from a multiband file with either one or two selected bands
-        source = gu.Raster(self.landsat_rgb_path, downsample=2)
-        selected_mask = source._load_only_mask(bands=bands)
-
-        # Compare with the mask of the same bands loaded as raster values
-        reference = gu.Raster(self.landsat_rgb_path, downsample=2, bands=bands)
-        expected_mask = np.ma.getmaskarray(reference.data)
-        assert np.array_equal(selected_mask, expected_mask)
-        assert not source.is_loaded
-
-    def test_load_only_mask__error_loaded_or_missing_name(self) -> None:
-        """Checks an error is raised when mask-only reading has no unloaded file to read."""
-
-        # A loaded raster already has its mask in memory
-        loaded = gu.Raster(self.landsat_b4_path, load_data=True)
-        with pytest.raises(ValueError, match="Data are already loaded"):
-            loaded._load_only_mask()
-
-        # Removing the filename leaves no source for a mask-only read
-        unnamed = gu.Raster(self.landsat_b4_path)
-        unnamed._name = None
-        with pytest.raises(AttributeError, match="Cannot load as name is not set anymore"):
-            unnamed._load_only_mask()
-
     @pytest.mark.parametrize("example", [landsat_b4_path, aster_dem_path, landsat_rgb_path])
     def test_get_mask(self, example: str) -> None:
         """
@@ -549,56 +374,6 @@ class TestRaster:
             ds = rst.to_xarray()
             rst3 = gu.Raster.from_xarray(ds=ds, dtype=rst.dtype)
             assert rst3.raster_equal(rst, strict_masked=False)
-
-    @pytest.mark.parametrize(
-        "raster_gcp_rpc",
-        ["gcp_projected", "gcp_nonlinear", "rpc_polynomial", "rpc_rational", "gcp_rpc_polynomial", "gcp_rpc_rational"],
-        indirect=True,
-    )
-    @pytest.mark.parametrize("method", ["to_file", "to_rio_dataset", "to_xarray", "to_xarray_file", "from_xarray_file"])
-    def test_metadata__roundtrip(self, raster_gcp_rpc: gu.Raster, tmp_path: Path, method: str) -> None:
-        """Checks that GCPs/RPCs and values survive both disk writing/reading, and in-memory conversions."""
-
-        # Export, then read the result back as a Raster
-        source = raster_gcp_rpc
-        if method == "to_file":
-            filename = tmp_path / "roundtrip.tif"
-            source.to_file(filename)
-            result = gu.Raster(filename)
-        elif method == "to_rio_dataset":
-            with source.to_rio_dataset() as dataset:
-                assert "RPC" not in dataset.tags()
-                result = gu.Raster(dataset, load_data=True)
-        else:
-            ds = source.to_xarray()
-            result = ds.rst.to_geoutils()
-            assert [g.asdict() for g in ds.rst.gcps[0]] == [g.asdict() for g in source.gcps[0]]
-            assert ds.rst.gcps[1] == source.gcps[1]
-            assert ds.rst.rpcs == source.rpcs
-            if method in ("to_xarray_file", "from_xarray_file"):
-                filename = tmp_path / "xarray_roundtrip.tif"
-                if method == "to_xarray_file":
-                    ds.rst.to_file(filename, tiled=True, blockxsize=256, blockysize=256)
-                else:
-                    result.to_file(filename)
-                result = gu.Raster(filename)
-                assert ds.rst.rpcs == source.rpcs
-                assert ds.rst.gcps[1] == source.gcps[1]
-                assert [g.asdict() for g in ds.rst.gcps[0]] == [g.asdict() for g in source.gcps[0]]
-
-        # We also read file metadata directly -so an RPC dictionary cannot be hidden in a default string tag)
-        if method in ("to_file", "to_xarray_file", "from_xarray_file"):
-            with rio.open(filename) as dataset:
-                assert "RPC" not in dataset.tags()
-                assert dataset.rpcs == source.rpcs
-
-        # TIFF rewrites GCP identifiers, so compare pixel and ground coordinates independently
-        expected_points = [(g.row, g.col, g.x, g.y, g.z) for g in source.gcps[0]]
-        actual_points = [(g.row, g.col, g.x, g.y, g.z) for g in result.gcps[0]]
-        assert actual_points == expected_points
-        assert result.gcps[1] == source.gcps[1]
-        assert result.rpcs == source.rpcs
-        np.testing.assert_array_equal(result.data.filled(source.nodata), source.data.filled(source.nodata))
 
     @pytest.mark.parametrize("raster_gcp_rpc", ["gcp_projected", "gcp_nonlinear"], indirect=True)
     @pytest.mark.parametrize("method", ["to_file", "to_rio_dataset", "to_xarray"])
@@ -850,12 +625,18 @@ class TestRaster:
 
         # 2.5/ Setter shift and using set_area_or_point() with options
         old_transform = raster_point.transform
-        # Setting "Area" from "Point" will shift the transform by default
+        # Setting "Area" from "Point" leaves the transform unchanged by default
         raster_point.area_or_point = "Area"
         assert raster_point.area_or_point == "Area"
-        assert raster_point.transform != old_transform
+        assert raster_point.transform == old_transform
 
-        # Setting "Point" should give back the original transform
+        # Opting into shifting moves the transform when changing interpretation
+        raster_point.set_area_or_point("Point", shift_half_pixel=True)
+        assert raster_point.transform != old_transform
+        raster_point.set_area_or_point("Area", shift_half_pixel=True)
+        assert raster_point.transform == old_transform
+
+        # Setting "Point" also leaves the transform unchanged
         raster_point.area_or_point = "Point"
         assert raster_point.area_or_point == "Point"
         assert raster_point.transform == old_transform
@@ -869,17 +650,14 @@ class TestRaster:
         assert raster_point.transform == old_transform
 
         # Setting "Area" passing a shift argument of False also shouldn't
-        raster_point.set_area_or_point("Area", shift_area_or_point=False)
+        raster_point.set_area_or_point("Area", shift_half_pixel=False)
         assert raster_point.area_or_point == "Area"
         assert raster_point.transform == old_transform
 
-        # Setting "Area" with a globally False argument of shift_area_or_point also shouldn't
-        gu.config["shift_area_or_point"] = False
+        # Changing to "Point" with default arguments also leaves the transform unchanged
         raster_point.set_area_or_point("Point")
         assert raster_point.area_or_point == "Point"
         assert raster_point.transform == old_transform
-        # We reset the config argument
-        gu.config["shift_area_or_point"] = True
 
         # 3/ With function creating a single Raster
 
@@ -896,79 +674,45 @@ class TestRaster:
         raster_point_copy = raster_point.copy()
         assert raster_point.area_or_point == raster_point_copy.area_or_point
 
-    def test_consistency_shift_area_or_point(self) -> None:
-        """
-        Check that the pixel interpration shifts for rasters (in set_area_or_point) and for points (xy2ij and
-        interp_points) are consistent.
-        """
+    @pytest.mark.parametrize(
+        "old_interpretation, new_interpretation, direction", [("Area", "Point", 1), ("Point", "Area", -1)]
+    )
+    @pytest.mark.parametrize("as_accessor", [False, True])
+    def test_set_area_or_point__shift_half_pixel(
+        self,
+        old_interpretation: Literal["Area", "Point"],
+        new_interpretation: Literal["Area", "Point"],
+        direction: int,
+        as_accessor: bool,
+    ) -> None:
+        """Checks that passing shift_half_pixel to set_area_or_point is the only case where it updates the transform."""
 
-        # Create a small raster to test on
-        rst_arr = np.arange(25, dtype="int32").reshape(5, 5)
-        rst = gu.Raster.from_array(rst_arr, transform=rio.transform.from_origin(0, 5, 1, 1), crs=4326)
+        # Create raster object and Xarray equiv
+        values = np.arange(25, dtype="int32").reshape(5, 5)
+        transform = rio.transform.from_origin(0, 5, 1, 1)
+        original = gu.Raster.from_array(values, transform=transform, crs=4326)
+        raster = original.to_xarray().rst if as_accessor else original
+        raster.set_area_or_point(old_interpretation, shift_half_pixel=False)
 
-        # Below, we compare the coordinates of shifted raster and shifted points
+        # We check attribute assignment updates metadata without changing transform
+        raster.area_or_point = new_interpretation
+        assert raster.transform == transform
+        raster.area_or_point = old_interpretation
+        assert raster.transform == transform
 
-        # 0/ Without shift, should always be the same for "Area", as nothing happens
+        # Read first value before changing the interpretation
+        x, y = raster.ij2xy(0, 0)
+        np.testing.assert_array_equal((x, y), (0.5, 4.5))
+        np.testing.assert_array_equal(np.asarray(raster.xy2ij(x, y)).ravel(), (0, 0))
+        assert raster.interp_at_points((x, y), as_array=True) == values[0, 0]
 
-        # For "Area", all the same
-        rst01 = rst.copy()
-        rst01.set_area_or_point("Area", shift_area_or_point=False)
-        ul1 = (rst01.bounds.left, rst01.bounds.top)
-        ul2 = rst01.ij2xy(0, 0)
-        # We can simply check that the upper left corner is at the same coordinates
-        assert ul1 == ul2
-
-        # For "Point", 0.5/0.5 index shift should match the upper left corner
-        rst02 = rst.copy()
-        rst02.set_area_or_point("Point", shift_area_or_point=False)
-        ul1 = (rst02.bounds.left, rst02.bounds.top)
-        ul2 = rst02.ij2xy(0.5, 0.5)
-        # We can simply check that the upper left corner is at the same coordinates
-        assert ul1 == ul2
-
-        # 1/ Shifting from "Point" to "Area"
-
-        # As a raster: set to "Point" without shift, then shift to "Area"
-        rst1 = rst.copy()
-        rst1.set_area_or_point("Point", shift_area_or_point=False)
-        rst1.set_area_or_point("Area")  # This shifts the transform and thus upper-left coordinates
-        ul1 = (rst1.bounds.left, rst1.bounds.top)
-
-        # As point: set to "Point" and simply extract the coordinates which already includes shifting in ij2xy
-        rst2 = rst.copy()
-        rst2.set_area_or_point("Point", shift_area_or_point=False)
-        # Upper left coordinates should match the 0/0 pixel
-        ul2 = rst2.ij2xy(0, 0)
-
-        assert ul1 == ul2
-
-        # An "Area" raster with the same georeferencing as a "Point" raster is shifted left
-        # and upwards by half a pixel (according to gdalinfo,
-        # e.g. https://github.com/opengeospatial/ogcapi-coverages/issues/92)
-        assert rst1.bounds.left == rst.bounds.left - rst.res[0] / 2
-        assert rst1.bounds.top == rst.bounds.top + rst.res[1] / 2
-
-        # 2/ From "Area" to "Point"
-
-        # As a raster: set to "Area" without shift, then shift to "Point"
-        rst1 = rst.copy()
-        rst1.set_area_or_point("Area", shift_area_or_point=False)
-        rst1.set_area_or_point("Point")  # This shifts the transform and thus upper-left coordinates
-        ul1 = (rst1.bounds.left, rst1.bounds.top)
-
-        # As point: set to "Point" and simply extract the coordinates
-        rst2 = rst.copy()
-        rst2.set_area_or_point("Area", shift_area_or_point=False)
-        # Upper left coordinates should match 0.5/0.5 pixel
-        ul2 = rst2.ij2xy(0.5, 0.5)
-
-        assert ul1 == ul2
-
-        # A "Point" raster with the same georeferencing as an "Area" raster is shifted right
-        # and downwards by half a pixel (according to gdalinfo,
-        # e.g. https://github.com/opengeospatial/ogcapi-coverages/issues/92)
-        assert rst1.bounds.left == rst.bounds.left + rst.res[0] / 2
-        assert rst1.bounds.top == rst.bounds.top - rst.res[1] / 2
+        # We pass argument for half-pixel shift, then read the transformed center
+        raster.set_area_or_point(new_interpretation, shift_half_pixel=True)
+        moved_x, moved_y = raster.ij2xy(0, 0)
+        np.testing.assert_array_equal((moved_x, moved_y), (x + direction * 0.5, y - direction * 0.5))
+        np.testing.assert_array_equal(np.asarray(raster.xy2ij(moved_x, moved_y)).ravel(), (0, 0))
+        assert raster.interp_at_points((moved_x, moved_y), as_array=True) == values[0, 0]
+        np.testing.assert_array_equal(np.asarray(raster.data).squeeze(), values)
 
     @pytest.mark.parametrize("example", [aster_dem_path, landsat_b4_path, landsat_rgb_path])
     def test_to_nanarray(self, example: str) -> None:
@@ -1022,122 +766,6 @@ class TestRaster:
         assert np.array_equal(actual_array, expected_array, equal_nan=True)
         assert np.array_equal(actual_mask, expected_mask)
 
-    @pytest.mark.parametrize("example", [aster_dem_path, landsat_b4_path, landsat_rgb_path])
-    def test_downsampling(self, example: str) -> None:
-        """
-        Check that self metadata are correctly updated when using downsampling
-        """
-        # Load raster at full resolution
-        rst_orig = gu.Raster(example)
-        bounds_orig = rst_orig.bounds
-
-        # -- Tries various downsampling factors to ensure rounding is needed in at least one case --
-        for down_fact in np.arange(2, 8):
-            rst_down = gu.Raster(example, downsample=int(down_fact))
-
-            # - Check that output resolution is as intended -
-            assert rst_down.res[0] == rst_orig.res[0] * down_fact
-            assert rst_down.res[1] == rst_orig.res[1] * down_fact
-
-            # - Check that downsampled width and height are as intended -
-            # Due to rounding, width/height can be up to 1 pixel larger than unrounded value
-            assert abs(rst_down.width - rst_orig.width / down_fact) < 1
-            assert abs(rst_down.height - rst_orig.height / down_fact) < 1
-            assert rst_down.shape == (rst_down.height, rst_down.width)
-
-            # - Check that bounds are updated accordingly -
-            # left/top bounds should be the same, right/bottom should be rounded to nearest pixel
-            bounds_down = rst_down.bounds
-            assert bounds_down.left == bounds_orig.left
-            assert bounds_down.top == bounds_orig.top
-            assert abs(bounds_down.right - bounds_orig.right) < rst_down.res[0]
-            assert abs(bounds_down.bottom - bounds_orig.bottom) < rst_down.res[1]
-
-            # - Check that metadata are consistent, with/out loading data -
-            assert not rst_down.is_loaded
-            width_unload = rst_down.width
-            height_unload = rst_down.height
-            bounds_unload = rst_down.bounds
-            rst_down.load()
-            width_load = rst_down.width
-            height_load = rst_down.height
-            bounds_load = rst_down.bounds
-            assert width_load == width_unload
-            assert height_load == height_unload
-            assert bounds_load == bounds_unload
-
-            # - Test that xy2ij are consistent with new image -
-            # Upper left
-            assert rst_down.xy2ij(rst_down.bounds.left, rst_down.bounds.top, shift_area_or_point=False) == (0, 0)
-            # Upper right
-            assert rst_down.xy2ij(
-                rst_down.bounds.right + rst_down.res[0], rst_down.bounds.top, shift_area_or_point=False
-            ) == (
-                0,
-                rst_down.width + 1,
-            )
-            # Bottom right
-            assert rst_down.xy2ij(
-                rst_down.bounds.right + rst_down.res[0], rst_down.bounds.bottom, shift_area_or_point=False
-            ) == (
-                rst_down.height,
-                rst_down.width + 1,
-            )
-            # One pixel right and down
-            assert rst_down.xy2ij(
-                rst_down.bounds.left + rst_down.res[0], rst_down.bounds.top - rst_down.res[1], shift_area_or_point=False
-            ) == (
-                1,
-                1,
-            )
-
-        # -- Check that error is raised when downsampling value is not valid --
-        with pytest.raises(TypeError, match="downsample must be of type int or float."):
-            gu.Raster(example, downsample=[1, 1])  # type: ignore
-        with pytest.raises(ValueError, match="downsample must be >=1."):
-            gu.Raster(example, downsample=0)  # type: ignore
-
-    @pytest.mark.parametrize("load_data", [False, True])
-    def test_init__downsample_regular_interval(self, tmp_path: pathlib.Path, load_data: bool) -> None:
-        """Checks that file opening downsampling keeps a constant interval."""
-
-        # Write input on dimensions not divisible by 6
-        values = np.arange(5_000, dtype=np.int32).reshape(50, 100)
-        source = gu.Raster.from_array(values, transform=rio.transform.from_origin(0, 50, 1, 1), crs=4326)
-        filename = tmp_path / "gradient.tif"
-        source.to_file(filename)
-
-        # Open with downsampling of 6
-        downsampled = gu.Raster(filename, downsample=6, load_data=load_data)
-        result = downsampled.data.data
-
-        # Check size is as expected, and values match the constant intervals
-        assert downsampled.shape == (8, 16)
-        assert np.all(np.diff(result, axis=0) == 600)
-        assert np.all(np.diff(result, axis=1) == 6)
-
-    @pytest.mark.parametrize("load_data", [False, True])
-    def test_init__downsample_uses_overview(self, tmp_path: pathlib.Path, load_data: bool) -> None:
-        """Checks that downsampling reads an overview when it can."""
-
-        # Write input for full array, then open with downsampling (without overview)
-        values = np.arange(5_000, dtype=np.int32).reshape(50, 100)
-        filename = tmp_path / "gradient.tif"
-        gu.Raster.from_array(values, rio.transform.from_origin(0, 50, 1, 1), 4326).to_file(filename)
-        without_overview = gu.Raster(filename, downsample=6, load_data=load_data).data.data.copy()
-
-        # Add overview for factors of 2 and 4, factor 4 should be the closest suitable overview
-        with rio.open(filename, "r+") as dataset:
-            dataset.build_overviews([2, 4], rio.enums.Resampling.nearest)
-
-        # Check that downsampling the new file uses the overview (slightly changes the sampled values)
-        # without changing the size/transform of the requested grid
-        downsampled = gu.Raster(filename, downsample=6, load_data=load_data)
-        result = downsampled.data.data
-        assert downsampled.shape == (8, 16)
-        assert downsampled.transform == rio.transform.from_origin(0, 50, 6, 6)
-        assert not np.array_equal(result, without_overview)
-
     def test_add_sub(self) -> None:
         """
         Test addition, subtraction and negation on a Raster object.
@@ -1186,10 +814,10 @@ class TestRaster:
             rng.integers(0, 255, (height + 1, width)).astype("float32"), transform=transform, crs=None
         )
         expected_message = "Both rasters must have the same shape, transform and CRS."
-        with pytest.raises(ValueError, match=expected_message):
+        with pytest.raises(GridMismatchError, match=expected_message):
             r1.__add__(r2)
 
-        with pytest.raises(ValueError, match=expected_message):
+        with pytest.raises(GridMismatchError, match=expected_message):
             r1.__sub__(r2)
 
         # different CRS
@@ -1199,10 +827,10 @@ class TestRaster:
             crs=rio.crs.CRS.from_epsg(4326),
         )
 
-        with pytest.raises(ValueError, match=expected_message):
+        with pytest.raises(GridMismatchError, match=expected_message):
             r1.__add__(r2)
 
-        with pytest.raises(ValueError, match=expected_message):
+        with pytest.raises(GridMismatchError, match=expected_message):
             r1.__sub__(r2)
 
         # different transform
@@ -1211,10 +839,10 @@ class TestRaster:
             rng.integers(0, 255, (height, width)).astype("float32"), transform=transform2, crs=None
         )
 
-        with pytest.raises(ValueError, match=expected_message):
+        with pytest.raises(GridMismatchError, match=expected_message):
             r1.__add__(r2)
 
-        with pytest.raises(ValueError, match=expected_message):
+        with pytest.raises(GridMismatchError, match=expected_message):
             r1.__sub__(r2)
 
     @pytest.mark.parametrize("example", [landsat_b4_path, aster_dem_path])
@@ -1606,7 +1234,6 @@ class TestRaster:
         assert intersection[3] == r.bounds[3]
 
         # -- Test with a non overlapping raster -- #
-        warnings.simplefilter("error")
         transform_shifted = (
             r.transform.a,
             r.transform.b,
@@ -1795,18 +1422,18 @@ class TestRaster:
         # -- Fifth, let's check that errors are raised when they should --
 
         # A ValueError if input nodata is neither a list, tuple, integer, floating
-        with pytest.raises(ValueError, match="Type of nodata not understood, must be float or int."):
+        with pytest.raises(InvalidNodataError, match="Type of nodata not understood, must be float or int."):
             r.set_nodata(new_nodata="this_should_not_work")  # type: ignore
 
         # A ValueError if nodata value is incompatible with dtype
         expected_message = r"Nodata value .* incompatible with self.dtype .*"
         if "int" in str(r.dtype):
-            with pytest.raises(ValueError, match=expected_message):
+            with pytest.raises(InvalidNodataError, match=expected_message):
                 # Feed a floating numeric to an integer type
                 r.set_nodata(0.5)
         elif "float" in str(r.dtype):
             # Feed a floating value not supported by our example data
-            with pytest.raises(ValueError, match=expected_message):
+            with pytest.raises(InvalidNodataError, match=expected_message):
                 r.set_nodata(np.finfo("longdouble").min)
 
         # -- Sixth, check the special behaviour with None
@@ -1919,9 +1546,11 @@ class TestRaster:
             with pytest.warns(UserWarning, match="Converting from .* may alter values.*"):
                 rout = r.astype(target_dtype2)  # type: ignore
 
-            assert np.array_equal(
-                r.data.data.astype(target_dtype2), rout.data.data
-            )  # Not the same array anymore with conversion
+            # Masked NaNs can warn when NumPy casts the reference array to integers
+            with np.errstate(invalid="ignore"):
+                assert np.array_equal(
+                    r.data.data.astype(target_dtype2), rout.data.data
+                )  # Not the same array anymore with conversion
 
             assert np.dtype(rout.dtype) == target_dtype2
             assert rout.data.dtype == target_dtype2
@@ -1980,132 +1609,6 @@ class TestRaster:
         np.testing.assert_array_equal(lazy_mask.data, eager_source.astype(bool).data)
         assert not source.is_loaded
 
-    @pytest.mark.parametrize("example", [landsat_b4_path, aster_dem_path])
-    def test_to_file(self, example: str) -> None:
-        # Read single band raster
-        img = gu.Raster(example)
-
-        # Temporary folder
-        temp_dir = tempfile.TemporaryDirectory()
-
-        # Save file to temporary file, with defaults opts
-        temp_file = os.path.join(temp_dir.name, "test.tif")
-        img.to_file(temp_file)
-        saved = gu.Raster(temp_file)
-        assert img.raster_equal(saved)
-        assert (Image.open(temp_file)).info["compression"] == "tiff_adobe_deflate"  # test no default compression
-        assert not saved._is_bigtiff()  # test default BIGTIFF param (IF_SAFER)
-
-        # Try to save with a pathlib path (create a new temp file for Windows)
-        path = pathlib.Path(temp_file)
-        img.to_file(path)
-
-        # Test additional option: one co_opts with tiled (with no compression)
-        co_opts = {"COMPRESS": "NONE"}
-        img.to_file(temp_file, co_opts=co_opts)
-        assert len((Image.open(temp_file)).tile) > 1  # test {TILED": "NO"} default value
-        saved = gu.Raster(temp_file)
-        assert not saved._is_bigtiff()  # test default BIGTIFF param (IF_SAFER)
-
-        # Test additional options: several co_opts with compress and bigtiff + metadata
-        co_opts = {"COMPRESS": "LZW", "BIGTIFF": "YES"}
-        metadata = {"Type": "test"}
-        img.to_file(temp_file, co_opts=co_opts, metadata=metadata)
-        saved = gu.Raster(temp_file)
-        assert img.raster_equal(saved)
-        assert (Image.open(temp_file)).info["compression"] == "tiff_lzw"  # test {"COMPRESS": "LZW"}
-        assert saved._is_bigtiff()  # test {"BIGTIFF": "YES"}
-        assert saved.tags["Type"] == "test"
-
-        # Test saving file in COG format
-        img.to_file(temp_file, driver="COG")
-        saved = gu.Raster(temp_file)
-        assert img.raster_equal(saved)
-        assert saved.tags["LAYOUT"] == "COG"
-
-        # Test that nodata value is enforced when masking - since value 0 is not used, data should be unchanged
-        img.to_file(temp_file, nodata=0)
-        saved = gu.Raster(temp_file)
-        assert np.ma.allequal(img.data, saved.data)
-        assert saved.nodata == 0
-
-        # Test that mask is preserved if nodata value is valid
-        mask = img.data == np.min(img.data)
-        img.set_mask(mask)
-        if img.nodata is not None:
-            img.to_file(temp_file)
-            saved = gu.Raster(temp_file)
-            assert np.array_equal(img.data.mask, saved.data.mask)
-
-        # Test that a warning is raised if nodata is not set and a mask exists (defined above)
-        if img.nodata is None:
-            with pytest.warns(UserWarning):
-                img.to_file(TemporaryFile())
-
-        # Test with blank argument
-        img.to_file(temp_file, blank_value=0)
-        saved = gu.Raster(temp_file)
-
-        assert np.array_equal(saved.data.data, np.zeros(np.shape(saved.data)))
-
-        # Clean up temporary folder - fails on Windows
-        try:
-            temp_dir.cleanup()
-        except (NotADirectoryError, PermissionError):
-            pass
-
-    def test_to_file__dtype(self, tmp_path: pathlib.Path) -> None:
-        """Checks that to_file() casts stored values and metadata to the requested dtype."""
-
-        # Create a byte raster with values that can be represented exactly as floats
-        values = np.arange(4, dtype=np.uint8).reshape(2, 2)
-        raster = gu.Raster.from_array(values, transform=rio.transform.from_origin(0, 2, 1, 1), crs=4326)
-        filename = tmp_path / "float-output.tif"
-
-        # Save forcing floating point type
-        raster.to_file(filename, dtype=np.float32)
-        saved = gu.Raster(filename)
-
-        # Check both file metadata and stored values use the requested type
-        assert np.dtype(saved.dtype) == np.dtype("float32")
-        assert np.array_equal(saved.data, values.astype(np.float32))
-
-    @pytest.mark.parametrize("explicit", [False, True])
-    def test_to_file__georeferencing(self, raster_gcp_rpc: gu.Raster, tmp_path: Path, explicit: bool) -> None:
-        """Checks that GCPs/RPCs are written properly (whether stored in the Raster object or passed during writing)."""
-
-        # Create an image with a CRS differing from the GCP CRS, and we add ordinary metadata
-        source = raster_gcp_rpc
-        image = gu.Raster.from_array(source.data, rio.Affine.identity(), 3857, nodata=source.nodata)
-        image.tags["label"] = "source"
-        if source.rpcs is not None:
-            image.tags["RPC"] = source.rpcs.to_gdal()
-        options = {}
-        if explicit:
-            options = {"gcps": source.gcps[0], "gcps_crs": source.gcps[1], "rpcs": source.rpcs}
-        else:
-            image.gcps, image.rpcs = source.gcps, source.rpcs
-        filename = tmp_path / "gcp_rcp_metadata.tif"
-
-        # We write to file, passing GCPs/RCPs in options
-        image.to_file(filename, metadata={"label": "output"}, **options)
-
-        # As TIFF rewrites GCP identifiers, we compare their coordinates and CRS separately
-        with rio.open(filename) as dataset:
-            points, point_crs = dataset.gcps
-            assert [(g.row, g.col, g.x, g.y, g.z) for g in points] == [
-                (g.row, g.col, g.x, g.y, g.z) for g in source.gcps[0]
-            ]
-            assert point_crs == source.gcps[1]
-            assert dataset.rpcs == source.rpcs
-            assert "RPC" not in dataset.tags()
-            assert bool(dataset.tags(ns="RPC")) == (source.rpcs is not None)
-            assert dataset.tags()["label"] == "output"
-            np.testing.assert_array_equal(dataset.read(), source.data.filled(source.nodata))
-        assert image.tags["label"] == "source"
-        if source.rpcs is not None:
-            assert image.tags["RPC"] == source.rpcs.to_gdal()
-
     @pytest.mark.parametrize("raster_gcp_rpc", ["rpc_polynomial", "rpc_rational"], indirect=True)
     @pytest.mark.parametrize("method", ["to_file", "to_rio_dataset"])
     def test_methods__rpc_tags(self, raster_gcp_rpc: gu.Raster, tmp_path: Path, method: str) -> None:
@@ -2133,23 +1636,6 @@ class TestRaster:
             assert "RPC" not in dataset.tags()
             assert dataset.tags(ns="RPC")
         assert image.tags["RPC"] == rpc_tags
-
-    def test_to_file__legacy_gcp_tuples(self, tmp_path: Path) -> None:
-        """Checks that passing a GCP when writing overwrites the affine transform of the raster, with a warning."""
-
-        # We create GCPs
-        source = gu.Raster.from_array(np.ones((4, 5)), rio.transform.from_origin(0, 4, 1, 1), 4326)
-        points = [(0, 0, 10, 50), (0, 5, 10.05, 50), (4, 0, 10, 49.96), (4, 5, 10.05, 49.96)]
-        filename = tmp_path / "legacy_gcps.tif"
-
-        # Check warning is raised, and affine transform is overwritten
-        with pytest.warns(UserWarning, match="geotransform previously set"):
-            source.to_file(filename, gcps=points)
-        result = gu.Raster(filename)
-        assert result.transform == rio.Affine.identity()
-        assert result.crs is None
-        assert result.gcps[1] == source.crs
-        assert [(g.row, g.col, g.x, g.y) for g in result.gcps[0]] == points
 
     @pytest.mark.parametrize("example", [landsat_b4_path, aster_dem_path, landsat_rgb_path])
     def test_from_array(self, example: str) -> None:
@@ -2194,7 +1680,7 @@ class TestRaster:
         rst.set_nodata(255)
 
         # Check that a not-compatible nodata will raise an error if casting is not true
-        with pytest.raises(ValueError, match="Nodata value*"):
+        with pytest.raises(InvalidNodataError, match="Nodata value*"):
             rst.from_array(data=rst.data, crs=rst.crs, transform=rst.transform, nodata=-99999, cast_nodata=False)
 
         # Otherwise it is re-cast automatically
@@ -2335,13 +1821,6 @@ class TestRaster:
         assert r1.stack(r2, reference=1, use_ref_bounds=True).shape == r2.shape
         assert r2.stack(r1, reference=1, use_ref_bounds=True).shape == r1.shape
 
-    def test_init__error_gcp_rcp_downsample(self, raster_gcp_rpc: gu.Raster) -> None:
-        """Checks an error is raised for opening downsampling before GCP/RPC orthorectification."""
-        with pytest.raises(NotImplementedError, match="before opening with downsample"):
-            gu.Raster(raster_gcp_rpc.name, downsample=2)
-        with pytest.raises(NotImplementedError, match="before opening with downsample"):
-            gu.open_raster(raster_gcp_rpc.name, downsample=2)
-
 
 class TestMask:
     """A mask is a boolean Raster, defined on file opening with is_mask=True."""
@@ -2474,31 +1953,6 @@ class TestMask:
         assert isinstance(mask, gu.Raster) and mask.is_mask
         assert np.array_equal(mask.data.data, rst.data.data >= 1)
         assert np.array_equal(mask.data.mask, rst.data.mask)
-
-    @pytest.mark.parametrize("mask", [mask_landsat_b4, mask_aster_dem, mask_everest])
-    def test_to_file(self, mask: gu.Raster) -> None:
-        """Test saving for masks"""
-
-        # Temporary folder
-        temp_dir = tempfile.TemporaryDirectory()
-
-        # Save file to temporary file, with defaults opts
-        temp_file = os.path.join(temp_dir.name, "test.tif")
-        mask.to_file(temp_file)
-        saved = gu.Raster(temp_file, is_mask=True)
-
-        # A raster (or mask) in-memory has more information than on disk, we need to update it before checking equality
-        # The values in its .data.data that are masked in .data.mask are not necessarily equal to the nodata value
-        mask.data.data[mask.data.mask] = True  # The default nodata 255 is converted to boolean True on masked values
-
-        # Check all attributes are equal
-        assert mask.raster_equal(saved)
-
-        # Clean up temporary folder - fails on Windows
-        try:
-            temp_dir.cleanup()
-        except (NotADirectoryError, PermissionError):
-            pass
 
 
 class TestArithmetic:
@@ -3035,7 +2489,7 @@ class TestArithmetic:
         assert (~m1).raster_equal(self.from_array(~m1.data, rst_ref=r1))
 
     @pytest.mark.parametrize("op", ops_2args)
-    def test_raise_errors(self, op: str) -> None:
+    def test_raise_errors(self, op: str, monkeypatch: pytest.MonkeyPatch) -> None:
         """
         Test that errors are properly raised in certain situations.
 
@@ -3082,6 +2536,7 @@ class TestArithmetic:
             getattr(self.r1, op)("some_string")
 
         # Different area or point interpretation for two-raster input
+        monkeypatch.setitem(gu.config, "warn_area_or_point", True)
         with pytest.warns(UserWarning, match='One raster has a pixel interpretation "Area" and the other "Point".*'):
             getattr(self.r2, op)(self.r1_wrong_aop)
 
@@ -3099,7 +2554,6 @@ class TestArithmetic:
     @pytest.mark.parametrize("dtype", ["float32", "uint8", "int32"])
     def test_numpy_functions(self, dtype: str) -> None:
         """Test how rasters can be used as/with numpy arrays."""
-        warnings.simplefilter("error")
         # Ignore the Affine 3.1 transition warning emitted inside Rasterio
         warnings.filterwarnings(
             "ignore",
@@ -3277,9 +2731,7 @@ class TestArrayInterface:
             com_dtype = np.dtype("O")
 
         # Catch warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=RuntimeWarning)
-
+        with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             # Check if our input dtype is possible on this ufunc, if yes check that outputs are identical
             if com_dtype in [str(np.dtype(t[0])) for t in ufunc.types]:  # noqa
                 # For a single output
@@ -3364,8 +2816,7 @@ class TestArrayInterface:
             com_dtype_tuple = (com_dtype1, com_dtype2)
 
         # Catch warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=RuntimeWarning)
+        with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             warnings.filterwarnings(
                 "ignore", category=UserWarning, message="Setting default nodata -99999 to mask non-finite values*"
             )
@@ -3455,9 +2906,7 @@ class TestArrayInterface:
         # com_dtype = np.find_common_type([dtype] + [arrfunc.types[0][0]], [])
 
         # Catch warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=RuntimeWarning)
-
+        with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             # Pass an argument for functions that require it (nanpercentile, percentile, quantile and nanquantile) and
             # define specific behaviour
             if "percentile" in arrfunc_str:
@@ -3551,9 +3000,7 @@ class TestArrayInterface:
         arrfunc = getattr(np, arrfunc_str)
 
         # Catch warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=RuntimeWarning)
-
+        with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             # Compute outputs
             output_rst = arrfunc(rst1, rst2)
             output_ma = arrfunc(rst1.data, rst2.data)
@@ -3618,7 +3065,7 @@ class TestArrayInterface:
             np.logical_and.reduce(rst1)
 
     @pytest.mark.parametrize("np_func_name", ufuncs_str_2nin_1nout + ufuncs_str_2nin_2nout + handled_functions_2in)  # type: ignore
-    def test_raise_errors_2nin(self, np_func_name: str) -> None:
+    def test_raise_errors_2nin(self, np_func_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
         """Check that proper errors are raised when input raster/array don't match (only 2-input functions)."""
 
         # Create Rasters
@@ -3682,5 +3129,6 @@ class TestArrayInterface:
             np_func(rst, ma_wrong_shape.filled(np.nan))
 
         aop_message = 'One raster has a pixel interpretation "Area" and the other "Point".*'
+        monkeypatch.setitem(gu.config, "warn_area_or_point", True)
         with pytest.raises(UserWarning, match=aop_message):
             np_func(rst, rst_wrong_aop)

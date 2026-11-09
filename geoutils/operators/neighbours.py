@@ -5,9 +5,10 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
+#
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+# http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,7 +20,6 @@
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -32,6 +32,7 @@ from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 
 from geoutils._typing import NDArrayBool, NDArrayNum, Number
+from geoutils.exceptions import InvalidResamplingError, _warn
 from geoutils.operators.base import LocalData
 from geoutils.operators.nodata import NodataHandling
 from geoutils.operators.overlap import (
@@ -384,10 +385,8 @@ def _check_regular_grid_neighbours(
             f"GridNeighbours does not contain the natural {method} interpolation stencil: {sorted(required)}."
         )
     if warn and supplied != required:
-        warnings.warn(
+        _warn(
             f"Raster {method} interpolation uses its natural stencil; extra GridNeighbours offsets are ignored.",
-            UserWarning,
-            stacklevel=3,
         )
 
 
@@ -407,7 +406,9 @@ def _compute_resampling_overlap(method: ScipyInterpolationMethod | Interpolator 
         return INTERPOLATION_ORDERS[method_name] + 1
     if isinstance(operator.default_neighborhood, GridNeighbours):
         return max(operator.default_neighborhood.overlap) + 1
-    raise ValueError("Chunked raster resampling requires a built-in method or a GridNeighbours neighborhood.")
+    raise InvalidResamplingError(
+        "Chunked raster resampling requires a built-in method or a GridNeighbours neighborhood."
+    )
 
 
 ##########################
@@ -517,8 +518,6 @@ def _prepare_grid_neighbours_data(
     points: tuple[Number, Number] | tuple[NDArrayNum, NDArrayNum],
     operator: Interpolator | Reducer,
     *,
-    area_or_point: Literal["Area", "Point"] | None,
-    shift_area_or_point: bool | None,
     nodata_propagation: NodataPropagation,
     neighborhood: GridNeighbours | None = None,
     band: int = 1,
@@ -543,11 +542,10 @@ def _prepare_grid_neighbours_data(
         x,
         y,
         transform=transform,
-        area_or_point=area_or_point,
-        shift_area_or_point=shift_area_or_point,
     )
 
     # Apply the window offsets around the source cell containing each requested point
+    source_rows, source_cols = source_rows + 0.5, source_cols + 0.5
     center_rows = np.floor(source_rows).astype(np.int64)
     center_cols = np.floor(source_cols).astype(np.int64)
     global_shape = (array.shape[0], array.shape[1]) if source_shape is None else source_shape
@@ -619,7 +617,6 @@ def _prepare_fractional_window_data(
     transform: rio.transform.Affine,
     points: tuple[Number, Number] | tuple[NDArrayNum, NDArrayNum],
     *,
-    area_or_point: Literal["Area", "Point"] | None,
     fractional_window: int,
     fractional_shape: Literal["square", "circular"] | None,
     coverage: GridCoverage = "fractional",
@@ -637,9 +634,8 @@ def _prepare_fractional_window_data(
     from geoutils.raster.referencing import _xy2ij
 
     # Floating row and column positions center each footprint on the requested point
-    source_rows, source_cols = _xy2ij(
-        points[0], points[1], transform, area_or_point, op=np.float64, shift_area_or_point=False
-    )
+    source_rows, source_cols = _xy2ij(points[0], points[1], transform, op=np.float64)
+    source_rows, source_cols = source_rows + 0.5, source_cols + 0.5
     if fractional_shape == "circular":
         # Match the circle used to select cell centers for this window size
         radius = fractional_window / 2
@@ -710,8 +706,6 @@ def _prepare_regular_interpolation_data(
     points: tuple[Number, Number] | tuple[NDArrayNum, NDArrayNum],
     method: ScipyInterpolationMethod | Interpolator,
     *,
-    area_or_point: Literal["Area", "Point"] | None,
-    shift_area_or_point: bool | None,
     nodata_propagation: NodataPropagation,
     band: int = 1,
     array_indices: tuple[NDArrayNum, NDArrayNum] | None = None,
@@ -741,8 +735,6 @@ def _prepare_regular_interpolation_data(
             transform,
             points,
             operator,
-            area_or_point=area_or_point,
-            shift_area_or_point=shift_area_or_point,
             nodata_propagation=nodata_propagation,
             band=band,
             source_index_offset=source_index_offset,
@@ -784,8 +776,6 @@ def _prepare_regular_interpolation_data(
             source.dtype,
             transform,
             method_name,
-            area_or_point,
-            shift_area_or_point,
             nodata_propagation,
         )
         return prediction, spline_inputs, "ignore"
@@ -799,8 +789,6 @@ def _prepare_regular_interpolation_data(
             x,
             y,
             transform=transform,
-            area_or_point=area_or_point,
-            shift_area_or_point=shift_area_or_point,
             op=index_type,
         )
     else:
@@ -923,7 +911,7 @@ def _prepare_point_gridding_data(
     if getattr(interface, "_is_xr", False):
         x, y, active_values = interface.to_xyz()
         values = active_values if data_name in (None, interface.data_name) else pc.coords[data_name].data
-        points = np.column_stack((x, y))
+        points = np.column_stack((np.asarray(x), np.asarray(y)))
         values = np.asarray(values)
     else:
         values = np.asarray(pc[data_name].values if data_name is not None else pc.geometry.z.values)
@@ -966,7 +954,7 @@ def _prepare_point_operator_data(
         x, y, active_values = interface.to_xyz()
         raw_values = active_values if data_name in (None, interface.data_name) else pc.coords[data_name].data
         raw_values = np.asarray(raw_values)
-        raw_points = np.column_stack((x, y))
+        raw_points = np.column_stack((np.asarray(x), np.asarray(y)))
     else:
         raw_values = np.asarray(pc[data_name].values if data_name is not None else pc.geometry.z.values)
         raw_points = np.column_stack((pc.geometry.x.values, pc.geometry.y.values))
