@@ -52,7 +52,7 @@ def tiff_block_size(size: int, requested: int) -> int:
 
 def read_raster_center(filename: str) -> float:
     """Read one central output pixel without loading the complete raster, to validate outputs values without loading."""
-
+    print(filename)
     with rio.open(filename) as dataset:
         row = dataset.height // 2
         col = dataset.width // 2

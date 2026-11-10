@@ -152,7 +152,6 @@ def stack(
 
     :returns: The merged raster with same CRS and resolution (and optionally bounds) as the reference.
     """
-    print("# stack rasters")
     import dask.array as da
     import xarray as xr
 
@@ -164,6 +163,17 @@ def stack(
     else:
         raise ValueError("reference should be either an integer or geoutils.Raster object")
 
+    """
+    mp_backend = mp_config is not None
+    # The check below can only run on Xarray
+    dask_backend = da is not None and reference_raster._chunks is not None
+
+    if mp_backend and dask_backend:
+        raise ValueError(
+            "Cannot use Multiprocessing and Dask simultaneously. To use Dask, remove mp_config parameter "
+            "from reproject(). To use Multiprocessing, open the file without chunks."
+        )
+    """
     # Set output bounds
     if use_ref_bounds:
         dst_bounds = reference_raster.bbox
@@ -182,57 +192,62 @@ def stack(
         source_raster=reference_raster, nodata=None, dtype=None, force_source_nodata=None
     )
 
-    # Make a data list and add all the reprojected rasters into it.
-    data: list[NDArrayNum] = []
-    # from contextlib import ExitStack, contextmanager
+    from contextlib import ExitStack
 
-    # total_bands = sum(r.count for r in rasters)
+    with ExitStack() as temporary_files:
+        # Make a data list and add all the reprojected rasters into it.
+        data: list[NDArrayNum] = []
+        # from contextlib import ExitStack, contextmanager
 
-    for raster in rasters:
-        # Reproject to reference grid
-        # Omit an unset reference nodata so unchanged grids can be copied below
-        reprojected_raster = raster.reproject(
-            bounds=dst_bounds,
-            res=reference_raster.res,
-            crs=reference_raster.crs,
-            dtype=reference_raster.data.dtype,
-            nodata=reference_raster.nodata,
-            resampling=resampling_method,
-            silent=True,
-            mp_config=mp_config,
-        )
+        # total_bands = sum(r.count for r in rasters)
+        for raster in rasters:
+            print("+1")
+            reproj_mp_config = temporary_files.enter_context(mp_config.temporary()) if mp_config is not None else None
 
-        if da is not None and isinstance(reference_raster.data, da.Array):
-            reprojected_raster = reprojected_raster.fillna(nodata)
-            if reprojected_raster.rst.count == 1:
-                reprojected_raster = reprojected_raster.expand_dims(dim={"band": [1]})
-            data.append(reprojected_raster)
-        else:
-            nb_band = (
-                reprojected_raster.rst.count
-                if isinstance(reprojected_raster, xr.DataArray)
-                else reprojected_raster.count
+            # Reproject to reference grid
+            # Omit an unset reference nodata so unchanged grids can be copied below
+            reprojected_raster = raster.reproject(
+                bounds=dst_bounds,
+                res=reference_raster.res,
+                crs=reference_raster.crs,
+                dtype=reference_raster.data.dtype,
+                nodata=reference_raster.nodata,
+                resampling=resampling_method,
+                silent=True,
+                mp_config=reproj_mp_config,
             )
-            if nb_band == 1:
-                data.append(reprojected_raster.data[:])
+
+            if da is not None and isinstance(reprojected_raster.data, da.Array):
+                reprojected_raster = reprojected_raster.fillna(nodata)
+
+                if reprojected_raster.rst.count == 1:
+                    reprojected_raster = reprojected_raster.expand_dims(dim={"band": [1]})
+                data.append(reprojected_raster)
             else:
-                for b in range(nb_band):
-                    data.append(reprojected_raster.data[b, :])
-
-    if da is not None and isinstance(reference_raster.data, da.Array):
-        res = xr.concat(data, dim="band")
-        res.encoding = data[0].encoding.copy()
-        res.rst.set_nodata(reference_raster.nodata)
-        return res
-    else:
-        # Convert to masked array
-        data = np.ma.asarray(data)
-        if reference_raster.nodata is not None:
-            nodata = reference_raster.nodata
+                nb_band = (
+                    reprojected_raster.rst.count
+                    if isinstance(reprojected_raster, xr.DataArray)
+                    else reprojected_raster.count
+                )
+                if nb_band == 1:
+                    data.append(reprojected_raster.data[:])
+                else:
+                    for b in range(nb_band):
+                        data.append(reprojected_raster.data[b, :])
+        if da is not None and isinstance(reference_raster.data, da.Array):
+            res = xr.concat(data, dim="band")
+            res.encoding = data[0].encoding.copy()
+            res.rst.set_nodata(reference_raster.nodata)
+            return res
         else:
-            nodata = _default_nodata(data.dtype)
-        data[np.isnan(data)] = nodata  # type: ignore
-
+            # Convert to masked array
+            data = np.ma.asarray(data)
+            if reference_raster.nodata is not None:
+                nodata = reference_raster.nodata
+            else:
+                nodata = _default_nodata(data.dtype)
+            data[np.isnan(data)] = nodata  # type: ignore
+    print("ici", data)
     # Save as Raster - needed as some child classes may not accept multiple bands
     r = Raster.from_array(
         data=data,
@@ -240,7 +255,7 @@ def stack(
         crs=reference_raster.crs,
         nodata=nodata,
     )
-
+    print(type(r))
     return r
 
 
@@ -289,7 +304,6 @@ def merge_rasters(
     :returns: The merged raster with same CRS and resolution (and optionally bounds) as the reference.
     """
     print("# merge rasters")
-    print(rasters[0].is_loaded)
 
     # Make sure merge_algorithm is a list
     if not isinstance(merge_algorithm, (list, tuple)):
